@@ -1,33 +1,25 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.4 — Exoskeleton × Engram Hybrid & Write-Time Ingest v0.4.0）
+# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.5 — Zero-Training Multi-Hop, Whitened SpanMaxSim & Symbolic Reasoning v0.5.0）
 
-## 1. 設計原則：Minidora完全凍結 × ガチガチ専用外骨格 × Engram融合
+## 1. 設計原則：Minidora完全凍結 × 学習ゼロ推論拡張
 
-**Babelea-Minidora v0.4.0** は、極小アテンションフリーモデル [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160** / 48テンソル）の重みと順伝播数式を **1bit も変更しない** まま、その物理定数を決定論的に逆利用して任意個体数 $N \ge 1$ の Swarm 読解精度（Char/Token F1 および `U4` 棄権精度）を最大化する純粋 Rust 知能層（外部依存クレート完全ゼロ・MIT License）である。
+**Babelea-Minidora v0.5.0** は、極小アテンションフリーモデル [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160** / 48テンソル）の重みと順伝播数式を **1bit も変更せず、勾配学習（SFT/追加学習）も一切行わない** まま、線形代数・音素骨格投影・有向エンティティ連鎖・記号マイクロ演算を組み合わせて任意個体数 $N \ge 1$ の Swarm 読解精度を極大化する純粋 Rust 知能層（外部依存クレート完全ゼロ・MIT License）である。
 
-## 2. 凍結 `summerAIO/minidora` の実測物理特性と v0.4.0 解決機構
+## 2. `v0.5.0` 学習ゼロ4大推論拡張（`src/reasoning.rs`）
 
-| 凍結 `minidora` の物理特性（実測値） | 素のSwarm / 単体Engramで起きる問題 | v0.4.0 Hybrid 外骨格の解決機構 |
-| :--- | :--- | :--- |
-| 各層の減衰中央値 $a_d \in [0.156, 0.260]$、`a_d >= 0.95` は全1,024次元中 **25次元**（`8+6+6+5`）のみ | `Fact → Query` 順ではクエリ通過中に短期250次元が $0.25^{18} \approx 10^{-11}$ に揮発 | **Query-First State Fork**：クエリを1回符号化して4KB状態を $N+1$ 分岐し、生成直前に事実スロットを直近注入 |
-| Byte-RGB 3チャネル独立埋め込み（`e0, e1, e2`） | `len % 3 != 0` の余り切り捨てによるUTF-8破損とチャネル位相ズレ | **RGB-3 Phase Lock**：`0..=2` 個の `0x20` パディングで全プロンプト・スロットを3B境界へ無損失整列 |
-| 非共有事実スロットに対する多数決合意 | 1コホートのみが正解事実を持つ場合、多数決で外れ値として $\mathcal{O}(1/N)$ に抑制 | **コホート2段階分離**：同一事実コホート内のみ $O(M \cdot E)$ コサイン中心性（または GRPO `RlConsensusMixer`）で統合し、異種コホート間は共鳴度スパース選択 |
-| アテンション（QKコピー機構）なし | 自由生成ではSFT事前分布や英語文末後の幻覚（babble tail）が混入 | **`Exoskeleton × Engram` Hybrid ラティス**：`ByteEngramCursor` ポインタ生成候補（根拠外末尾除去済み）を対照ラティス候補へ直接融合し、$\tilde{\ell}=(1+\lambda)\ell_{\text{swarm}}-\lambda\ell_0$ で大域最適解を選択 |
-| エンティティ共有時の未記載属性ハルシネーション | 主語（例：`本番環境`）だけ一致し質問属性（`月額コスト`・`電話番号`）が無いパックで既存属性を誤答 | **Attribute-Aware `U4` Gate**：価格・日時/期限・連絡先などの疑問属性と上位スロットの属性整合を検証し、未記載時は生成ステップ `0` で確定棄権 |
+1. **教師なし All-but-the-Top (`k = 2`) 白色化 ＋ ColBERT型 `SpanMaxSim`**
+   - 凍結 `PNRLM4` のピクセル平均ベクトルは UTF-8 日本語プレフィックス（`0xE3`）と機能語（助詞・語尾）が作る異方性円錐に密集する（素の平均コサイン `0.663`、純粋隠れ状態 Top-1 検索率 **`44.4%`**）。
+   - クエリ＋候補スロット群の全ピクセル正規化軌跡（追加順伝播コスト `0` で `extract_dual_band_signature` から同時回収）に対し、局所バッチ平均 $\mu$ とべき乗法で抽出した上位2主成分 $u_1, u_2 \in \mathbb{R}^{256}$ を直交除去した上でピクセル単位の遅延相互作用 $\text{SpanMaxSim}(Q, S_m) = \frac{1}{|Q|}\sum_i \max_j \langle \tilde{q}_i, \tilde{s}_{m,j}\rangle$ を算出する。これにより平均コサインは `0.128` へ等方化し、語彙特徴ゼロの純粋ニューラル Top-1 検索率が **`44.4% -> 61.9%`（`+17.5 pt`）** へ向上する。
+2. **辞書ゼロ カタカナ⇔ASCII 音素骨格ブリッジ（Phonological Metaphone）**
+   - 単語辞書を一切ハードコードせず、カタカナモーラ子音骨格と英語 Metaphone 子音骨格（L/R統合・B/V統合・`-tion/-sion -> sn`・語末 `-ng` 保持・母音後の非母音前 `r` 長音化吸収・隣接2語複合連結）へ決定論射影することで、`キャッシュ ↔ cache`、`データベース ↔ database`、`ステージング ↔ staging`、`レートリミット ↔ rate limit`、`メトリクスサーバー ↔ metrics server` 等を双方向一致させる。
+3. **2〜3ホップ有向エンティティ連鎖追跡（`RHS(S_1) -> LHS(S_2) -> LHS(S_3)`）＆ 所有格属性 `U4` ゲート**
+   - 第1ヒット文の述語部（RHS）に出現した未知エンティティ $B_1$ が別スロットの主題部（LHS）へ引き継がれる有向連鎖を最大3ホップ追跡して推移結合文を生成する一方、`XのYは？` で主題 `X` のみ一致し目的属性 `Y`（例：`自宅住所`）が全ホップを通じて未記載の場合は確実に `U4` 棄権を発火させる。
+4. **記号マイクロ演算器 ＆ 劣モジュラ並立複文合成（`AとB` / `A and B`）**
+   - 順不同の `YYYY-MM-DD` 日付群に対する最新/最古抽出・正確な日数差減算（`何日間`）・単位整合つき合計（`合計` / `total`）・件数/回数カウント（`何回` / `何件`）、および互いに排他な質問要素をカバーする2スロットの質問出現順統合を行う。
 
-## 3. ゼロLLM書き込み蒸留エンジン（`babelea-minidora ingest`）
+## 3. 凍結 `summerAIO/minidora` 実測ベンチマーク比較（全78問）
 
-`src/neveremem.rs` の `ingest_raw_text_to_repo` は外部LLM呼び出しゼロで生テキスト・会話ログを構造化 `entries/*.md` に変換する：
-
-1. **文分割・メタ装飾剥離**：箇条書き・話者ラベル・`<|endoftext|>`・`[CURRENT]/[PAST]` を除去し原子文へ分解。
-2. **自動分類**：`EntryType`（`fact | episode | intention`）、`subject`（`self | counterpart | world`）、`depth`（話し方等の自己規範は `core` + `locked: true`、通常事実は `surface`）、`salience`（`1..=5`）を決定論付与。
-3. **加算的相対日時解決**：`昨日` / `3日前` / `5 days ago` 等を原文改変なしで末尾 `[YYYY-MM-DD]` として接地。
-4. **重複確認と時間的上書き（Supersession）**：同一内容の再入力は `updated` 更新・`settled -> surface` 浮上で確認し、同一主題（`extract_statement_topic_head`）で数値・否定極性・ドメイン値が衝突する旧 `surface` 事実は自動的かつ非破壊に `depth: settled` へ沈降させ 1-hop `related` で新旧を双方向リンクする。`InjectionPack.settled_flags` により、現在質問では新事実が優先され、過去質問（`以前〜でしたか？`）では `settled` 履歴が正確に復元される。
-
-## 4. 5カテゴリ敵対的ベンチマーク実測値（`examples/hard_qa_bench.jsonl`、全40問）
-
-凍結 `summerAIO/minidora`（SHA `8dcf5efc`、`--agents 8`、`budget = 100` tokens）における比較実測値：
-
-- **カテゴリ構成（各8問 × 5 = 40問）**：時間遷移 `[CURRENT]/[PAST]` & ISO日付（`temp-01..08`）、数値・否定競合（`conf-01..08`）、事実×行動意図ルーティング（`int-01..08`）、高類似エンティティ共有 `U4` 棄権トラップ（`u4-01..08`）、英語・コード識別子 `<|endoftext|>` パック（`en-01..08`）。
-- **`--decoder engram` 単体**：Macro F1 **`0.7172`**
-- **`--decoder hybrid`（`v0.4.0` 既定：`Exoskeleton × Engram` 融合 + `examples/tuned_profile.json`）**：Macro F1 **`0.9983`**（**39 / 40 完全一致**、`U4` 棄権トラップ **8 / 8 = 100%**、`examples/sample_qa_bench.jsonl` では **`1.0000`**）。
-- **Pure-NumPy GRPO `RlConsensusMixer` 学習（`python/train_rl_mixer_numpy.py --qa examples/hard_qa_bench.jsonl`）**：Query-First State Fork 上の `256` 次元隠れ状態のみから正解コホートを当てる Top-1 識別精度を任意個体数 $N \in \{4, 8, 13, 17, 24, 32\}$ 平均で **`40.6% -> 46.9%`** へ引き上げ、`safetensors` 形式で出力。
+| ベンチマーク | カテゴリ内訳 | `v0.4.0` F1 | `v0.5.0` F1 | 完全一致数 (`v0.5.0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`hard_qa_bench_v2.jsonl` (32問)** | 日英横断 `xscript` (`0.0000→1.0000`) / 2-3段推論 `hop` (`0.5787→1.0000`) / 日付・集計 `calc` (`0.4582→1.0000`) / 複文合成 `multi` (`0.6994→1.0000`) | `0.4341` | **`1.0000`** | **`32 / 32`** (`+56.59 pt`) |
+| **`hard_qa_bench.jsonl` (40問)** | 時間 `[CURRENT]/[PAST]` / 数値・否定競合 / `Fact×Intention` / `U4` トラップ (`8/8`) / 英語・識別子 | `0.9983` | **`0.9983`** | **`39 / 40`** (退行ゼロ) |
+| **`sample_qa_bench.jsonl` (6問)** | 基本QA ＋ `U4` 棄権 | `1.0000` | **`1.0000`** | **`6 / 6`** |

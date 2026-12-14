@@ -13,6 +13,11 @@
 use crate::babelea::{is_gated_insufficient, DEFAULT_ABSTENTION_JA};
 use crate::engram::DEFAULT_COPY_BOOST;
 use crate::neveremem::{estimate_o200k_tokens, InjectionPack};
+use crate::reasoning::{
+    compute_whitened_span_maxsim, count_cross_script_phonetic_hits, discover_multihop_chains,
+    extract_phonetic_tokens, is_symbolic_calc_query, synthesize_coordinated_multiclause,
+    synthesize_symbolic_candidates, violates_possessive_target_u4,
+};
 use crate::pnrlm4::{pack_aligned_rgb3, pack_utf8_to_pixels, AgentState, E, NL};
 use crate::swarm::{
     agent_noise_schedule, assign_agent_cohort, fuse_cohort_states_and_hidden, SwarmConfig,
@@ -432,6 +437,7 @@ impl<'a> MinidoraExoskeleton<'a> {
         let mut any_anchor_hit = false;
         let mut has_current_competitor = false;
         let mut has_past_competitor = false;
+        let mut slot_trajs: Vec<Vec<[f32; E]>> = Vec::with_capacity(compiled.slots.len());
         for sl in &mut compiled.slots {
             let (lex, hit) = lexical_anchor_overlap(&q_units, query, &sl.text);
             sl.lexical_score = lex;
@@ -450,6 +456,12 @@ impl<'a> MinidoraExoskeleton<'a> {
             let s_sig = model.extract_dual_band_signature(&s_px, &self.slow_coords);
             sl.traj_cos = dot_256(&q_sig.mean_traj, &s_sig.mean_traj).clamp(0.0, 1.0);
             sl.slow_cos = dot_slice(&q_sig.slow_regs, &s_sig.slow_regs).clamp(0.0, 1.0);
+            slot_trajs.push(s_sig.pixel_traj);
+        }
+
+        let whitened_maxsim = compute_whitened_span_maxsim(&q_sig.pixel_traj, &slot_trajs);
+        for (sl, &wms) in compiled.slots.iter_mut().zip(whitened_maxsim.iter()) {
+            sl.traj_cos = (0.40 * sl.traj_cos + 0.60 * wms).clamp(0.0, 1.0);
         }
 
         for sl in &mut compiled.slots {
@@ -500,12 +512,40 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
         }
 
+        let pre_texts: Vec<String> = compiled.slots.iter().map(|s| s.text.clone()).collect();
+        let pre_chains = discover_multihop_chains(query, &q_units, &pre_texts, compiled.style);
+        for ch in &pre_chains {
+            let base_res = compiled.slots[ch.hop1_idx].resonance;
+            if let Some(mid) = ch.mid_idx {
+                compiled.slots[mid].resonance = compiled.slots[mid].resonance.max(base_res * 0.94);
+                compiled.slots[mid].has_anchor_hit = true;
+            }
+            compiled.slots[ch.final_idx].resonance =
+                compiled.slots[ch.final_idx].resonance.max(base_res * 0.96);
+            compiled.slots[ch.final_idx].has_anchor_hit = true;
+            any_anchor_hit = true;
+        }
+
+        let has_symbolic = is_symbolic_calc_query(query)
+            && !synthesize_symbolic_candidates(
+                query,
+                &extract_topic_prefix(query),
+                &pre_texts,
+                compiled.style,
+            )
+            .is_empty();
+        if has_symbolic {
+            any_anchor_hit = true;
+        }
+
         compiled
             .slots
             .sort_by(|a, b| b.resonance.total_cmp(&a.resonance));
 
+        let sorted_texts: Vec<String> = compiled.slots.iter().map(|s| s.text.clone()).collect();
         let top_res = compiled.slots[0].resonance;
-        let attr_incompatible = violates_u4_interrogative_attribute(query, &compiled.slots);
+        let attr_incompatible = violates_u4_interrogative_attribute(query, &compiled.slots)
+            || violates_possessive_target_u4(query, &sorted_texts, asks_action);
         if attr_incompatible
             || (!any_anchor_hit
                 && (top_res < self.profile.u4_gate_thresh
@@ -1068,7 +1108,7 @@ fn build_candidate_lattice(
             if s.role == SlotRole::Intention || s.resonance < top_res * 0.65 {
                 return false;
             }
-            if top_lex >= 0.35 && s.has_anchor_hit && s.lexical_score < top_lex * 0.55 {
+            if top_lex >= 0.35 && s.has_anchor_hit && s.lexical_score < top_lex * 0.72 {
                 return false;
             }
             if !asks_past && lead_role == Some(SlotRole::CurrentFact) && s.role == SlotRole::PastFact {
@@ -1096,7 +1136,7 @@ fn build_candidate_lattice(
             push_cand(pol, anchors.clone(), fact.resonance, 0.05);
         }
 
-        if !topic_pfx.is_empty() {
+        if !topic_pfx.is_empty() && !crate::reasoning::has_explicit_coordination(query) {
             if let Some(pos) = fact.text.find(topic_pfx) {
                 let tail = &fact.text[pos + topic_pfx.len()..];
                 if !tail.is_empty() {
@@ -1166,6 +1206,55 @@ fn build_candidate_lattice(
                 }
             }
         }
+    }
+
+    let all_slot_texts: Vec<String> = slots
+        .iter()
+        .filter(|s| s.role != SlotRole::Intention)
+        .map(|s| s.text.clone())
+        .collect();
+    let q_units_lat = extract_content_units(query);
+
+    // Zero-training Symbolic Micro-Operators (chronological min/max, day-delta, unit sum, count)
+    if is_symbolic_calc_query(query) {
+        let relevant_texts: Vec<String> = if slots.iter().filter(|s| s.has_anchor_hit).count() >= 2 {
+            slots
+                .iter()
+                .filter(|s| s.role != SlotRole::Intention && s.has_anchor_hit)
+                .map(|s| s.text.clone())
+                .collect()
+        } else {
+            all_slot_texts.clone()
+        };
+        for (sym_txt, sym_anchors) in
+            synthesize_symbolic_candidates(query, topic_pfx, &relevant_texts, style)
+        {
+            push_cand(sym_txt, sym_anchors, top_res, 1.15);
+        }
+    }
+
+    // Zero-training 2-3 Hop Transitive Entity-Chain Candidates
+    for ch in discover_multihop_chains(query, &q_units_lat, &all_slot_texts, style) {
+        let mut mh_anchors = extract_must_anchors(&all_slot_texts[ch.hop1_idx], query);
+        for a in extract_must_anchors(&all_slot_texts[ch.final_idx], query) {
+            if !mh_anchors.contains(&a) {
+                mh_anchors.push(a);
+            }
+        }
+        push_cand(ch.synthesized_text, mh_anchors, top_res, 0.92);
+    }
+
+    // Zero-training Submodular Coordinated Multi-Clause Synthesis (`AとB` / `A and B`)
+    if let Some((i1, i2, coord_txt)) =
+        synthesize_coordinated_multiclause(query, &q_units_lat, &all_slot_texts, style)
+    {
+        let mut coord_anchors = extract_must_anchors(&all_slot_texts[i1], query);
+        for a in extract_must_anchors(&all_slot_texts[i2], query) {
+            if !coord_anchors.contains(&a) {
+                coord_anchors.push(a);
+            }
+        }
+        push_cand(coord_txt, coord_anchors, top_res, 0.95);
     }
 
     if top_facts.len() >= 2 {
@@ -1659,10 +1748,16 @@ fn lexical_anchor_overlap(q_units: &[String], raw_q: &str, slot_text: &str) -> (
             hits += 1;
         }
     }
-    let unit_ratio = if q_units.is_empty() {
+    let q_phon = extract_phonetic_tokens(raw_q);
+    let s_phon = extract_phonetic_tokens(slot_text);
+    let phon_hits = count_cross_script_phonetic_hits(&q_phon, &s_phon);
+    let total_hits = (hits + phon_hits).min(q_units.len().max(phon_hits));
+
+    let denom = q_units.len().max(q_phon.len()).max(1);
+    let unit_ratio = if q_units.is_empty() && q_phon.is_empty() {
         0.0
     } else {
-        (hits as f32) / (q_units.len() as f32)
+        (total_hits as f32) / (denom as f32)
     };
 
     let q_chars: Vec<char> = raw_q
@@ -1692,8 +1787,9 @@ fn lexical_anchor_overlap(q_units: &[String], raw_q: &str, slot_text: &str) -> (
         (bg_hits as f32) / (bg_total as f32)
     };
 
-    let score = (0.72 * unit_ratio + 0.28 * bg_ratio).clamp(0.0, 1.0);
-    (score, hits > 0)
+    let phon_bonus = if phon_hits > 0 && bg_ratio == 0.0 { 0.22 * (phon_hits.min(2) as f32) } else { 0.0 };
+    let score = (0.72 * unit_ratio + 0.28 * bg_ratio + phon_bonus).clamp(0.0, 1.0);
+    (score, total_hits > 0)
 }
 
 pub fn extract_topic_prefix(query: &str) -> String {

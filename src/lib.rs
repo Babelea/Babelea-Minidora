@@ -1,4 +1,4 @@
-//! `babelea-minidora` (`v0.4.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! `babelea-minidora` (`v0.5.0`): Zero-dependency Rust Minidora-dedicated deterministic
 //! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
@@ -8,6 +8,7 @@ pub mod engram;
 pub mod exoskeleton;
 pub mod neveremem;
 pub mod pnrlm4;
+pub mod reasoning;
 pub mod safetensors;
 pub mod swarm;
 
@@ -496,5 +497,67 @@ depth: surface
         let past_ans = exo.answer_injection("以前の本番環境はどこでしたか？", &past_inj, &cfg);
         assert!(past_ans.answer.contains("大阪リージョン"), "got past: {}", past_ans.answer);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v050_zero_training_xscript_multihop_symbolic_and_multiclause() {
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
+        let cfg = SwarmConfig::default();
+
+        // 1. Cross-script Katakana <-> English without dictionary
+        let xs = exo.answer_raw_pack(
+            "キャッシュの有効期間は何秒ですか？",
+            "Auth tokens expire after 24 hours.<|endoftext|>User profile cache expires in 300 seconds.",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(!xs.gated);
+        assert!(xs.answer.contains("300 seconds"), "got: {}", xs.answer);
+
+        // 2. 3-hop directional chain (S1 -> S2 -> S3) + missing possessive attribute U4 trap
+        let hop3 = exo.answer_raw_pack(
+            "バッチ処理ワーカーのGPU構成は何ですか？",
+            "バッチ処理ワーカーはクラスタ k8s-batch-east で動いている。\nk8s-batch-east はノードプール pool-g5 に属している。\npool-g5 のGPU構成は NVIDIA A10G である。\npool-c6 の構成は CPU 専用である。",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(!hop3.gated);
+        assert!(hop3.answer.contains("NVIDIA A10G"), "got: {}", hop3.answer);
+
+        let hop_u4 = exo.answer_raw_pack(
+            "決済APIの担当者の自宅住所はどこですか？",
+            "決済APIの担当者は高橋である。\n高橋の内線番号は4512番である。",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(hop_u4.gated, "expected possessive U4 abstention, got: {}", hop_u4.answer);
+
+        // 3. Symbolic day-delta & coordinated multi-clause synthesis
+        let calc = exo.answer_raw_pack(
+            "設計開始からリリース完了まで何日間かかりましたか？",
+            "2026-12-02に設計を開始した。\n2026-12-14にリリースが完了した。",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(calc.answer.contains("12日間"), "got: {}", calc.answer);
+
+        let multi = exo.answer_raw_pack(
+            "白波会館の開館時間と休館日を教えてください。",
+            "白波会館の開館時間は午前9時から午後5時までである。\n駐車場は南側にある。\n白波会館の休館日は毎週月曜日である。",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(
+            multi.answer.contains("午前9時") && multi.answer.contains("毎週月曜日") && !multi.answer.contains("南側"),
+            "got: {}",
+            multi.answer
+        );
     }
 }

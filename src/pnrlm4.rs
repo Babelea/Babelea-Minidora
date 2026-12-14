@@ -40,6 +40,7 @@ impl AgentState {
 #[derive(Clone, Debug)]
 pub struct DualBandSignature {
     pub mean_traj: [f32; E],
+    pub pixel_traj: Vec<[f32; E]>,
     pub slow_regs: Vec<f32>,
     pub final_state: AgentState,
     pub x_last: [f32; E],
@@ -301,16 +302,19 @@ impl Pnrlm4Model {
     ) -> DualBandSignature {
         let mut state = AgentState::new();
         let mut mean_traj = [0.0f32; E];
+        let mut pixel_traj = Vec::with_capacity(pixels.len());
         let mut x_last = [0.0f32; E];
 
         if !pixels.is_empty() {
             let inv_len = 1.0f32 / (pixels.len() as f32);
             for &px in pixels {
                 x_last = self.step_pixel_unscaled(px, &mut state, 0.0, 1, 0);
-                let h_norm = self.apply_final_norm(&x_last);
+                let mut h_norm = self.apply_final_norm(&x_last);
                 for d in 0..E {
                     mean_traj[d] += h_norm[d] * inv_len;
                 }
+                l2_normalize_in_place(&mut h_norm);
+                pixel_traj.push(h_norm);
             }
             l2_normalize_in_place(&mut mean_traj);
         }
@@ -323,6 +327,7 @@ impl Pnrlm4Model {
 
         DualBandSignature {
             mean_traj,
+            pixel_traj,
             slow_regs,
             final_state: state,
             x_last,

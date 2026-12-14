@@ -1,4 +1,4 @@
-//! `babelea-minidora` CLI (`v0.4.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! `babelea-minidora` CLI (`v0.5.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
 //! Write-Time Deterministic `ingest` Memory Distiller, & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`)
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4`).
 
