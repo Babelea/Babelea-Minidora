@@ -909,17 +909,34 @@ fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> HashMap<String, 
 }
 
 fn tokenize_search(text: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Script {
+        Kanji,
+        Katakana,
+        Hiragana,
+    }
+
     let mut out = Vec::new();
     let mut ascii_buf = String::new();
     let mut cjk_buf: Vec<char> = Vec::new();
+    let mut cjk_script: Option<Script> = None;
 
     let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if !buf.is_empty() {
+        if buf.is_empty() {
+            return;
+        }
+        let parts = split_camel_case(buf);
+        if parts.len() > 1 {
+            for p in &parts {
+                out.push(stem_en_lite(&p.to_ascii_lowercase()));
+            }
+            out.push(stem_en_lite(&buf.to_ascii_lowercase()));
+        } else {
             out.push(stem_en_lite(&buf.to_ascii_lowercase()));
         }
         buf.clear();
     };
-    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+    let flush_cjk = |buf: &mut Vec<char>, script: &mut Option<Script>, out: &mut Vec<String>| {
         if buf.len() == 1 {
             out.push(buf[0].to_string());
         } else if buf.len() >= 2 {
@@ -936,23 +953,64 @@ fn tokenize_search(text: &str) -> Vec<String> {
             }
         }
         buf.clear();
+        *script = None;
     };
 
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk_buf, &mut out);
+            flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
             ascii_buf.push(ch);
-        } else if is_kanji(ch) || is_katakana(ch) {
-            flush_ascii(&mut ascii_buf, &mut out);
-            cjk_buf.push(ch);
         } else {
-            flush_ascii(&mut ascii_buf, &mut out);
-            flush_cjk(&mut cjk_buf, &mut out);
+            let next_script = if is_kanji(ch) {
+                Some(Script::Kanji)
+            } else if is_katakana(ch) {
+                Some(Script::Katakana)
+            } else if is_hiragana(ch) {
+                Some(Script::Hiragana)
+            } else {
+                None
+            };
+            if let Some(sc) = next_script {
+                flush_ascii(&mut ascii_buf, &mut out);
+                if cjk_script.is_some() && cjk_script != Some(sc) {
+                    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+                }
+                cjk_script = Some(sc);
+                cjk_buf.push(ch);
+            } else {
+                flush_ascii(&mut ascii_buf, &mut out);
+                flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
+            }
         }
     }
     flush_ascii(&mut ascii_buf, &mut out);
-    flush_cjk(&mut cjk_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
     out
+}
+
+fn split_camel_case(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 1 {
+        return vec![s];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let is_boundary = (prev.is_ascii_lowercase() || prev.is_ascii_digit())
+            && curr.is_ascii_uppercase()
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()));
+        if is_boundary {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn sentence_overlap_score(sent: &str, q_terms: &[String]) -> f64 {
@@ -1018,16 +1076,28 @@ fn resolve_relative_date_additive(line: &str, event_date: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let offset = if line.contains("一昨日") {
         Some(-2)
+    } else if line.contains("明後日") || lower.contains("day after tomorrow") {
+        Some(2)
     } else if line.contains("昨日") || lower.contains("yesterday") {
         Some(-1)
     } else if line.contains("明日") || line.contains("翌日") || lower.contains("tomorrow") {
         Some(1)
+    } else if line.contains("今日") || line.contains("本日") || lower.contains("today") {
+        Some(0)
     } else if line.contains("来週") || lower.contains("next week") {
         Some(7)
     } else if line.contains("先週") || lower.contains("last week") {
         Some(-7)
+    } else if line.contains("来月") || lower.contains("next month") {
+        Some(30)
+    } else if line.contains("先月") || lower.contains("last month") {
+        Some(-30)
+    } else if line.contains("来年") || lower.contains("next year") {
+        Some(365)
+    } else if line.contains("去年") || line.contains("昨年") || lower.contains("last year") {
+        Some(-365)
     } else {
-        None
+        parse_relative_n_days(line, &lower)
     };
 
     if let Some(delta) = offset {
@@ -1076,6 +1146,63 @@ fn parse_bracket_list(s: &str) -> Vec<String> {
         .map(|item| unquote(item.trim()))
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+fn is_hiragana(c: char) -> bool {
+    ('\u{3040}'..='\u{309F}').contains(&c)
+}
+
+fn parse_relative_n_days(line: &str, lower: &str) -> Option<i64> {
+    if let Some(idx) = line.find("日前") {
+        let digits: String = line[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            return Some(-n);
+        }
+    }
+    if let Some(idx) = line.find("日後") {
+        let digits: String = line[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            return Some(n);
+        }
+    }
+    if let Some(idx) = lower.find(" days ago") {
+        let digits: String = lower[..idx]
+            .trim_end()
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            return Some(-n);
+        }
+    }
+    if let Some(idx) = lower.find("in ") {
+        let rest = &lower[idx + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && rest[digits.len()..].starts_with(" days") {
+            if let Ok(n) = digits.parse::<i64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn is_kanji(c: char) -> bool {
@@ -1153,4 +1280,63 @@ pub fn days_to_iso(days: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tokenize_code_identifiers() {
+        let camel = tokenize_search("getUserById");
+        assert!(camel.contains(&"get".to_string()));
+        assert!(camel.contains(&"user".to_string()));
+        assert!(camel.contains(&"by".to_string()));
+        assert!(camel.contains(&"id".to_string()));
+
+        let acronym = tokenize_search("HTTPServer");
+        assert!(acronym.contains(&"http".to_string()));
+        assert!(acronym.contains(&"serv".to_string()) || acronym.contains(&"server".to_string()));
+
+        let snake = tokenize_search("parse_iso_days");
+        assert!(snake.contains(&"pars".to_string()) || snake.contains(&"parse".to_string()));
+        assert!(snake.contains(&"iso".to_string()));
+        assert!(snake.contains(&"day".to_string()) || snake.contains(&"days".to_string()));
+    }
+
+    #[test]
+    fn test_tokenize_japanese_scripts() {
+        let mixed = tokenize_search("食べる");
+        assert!(mixed.contains(&"食".to_string()));
+        assert!(mixed.contains(&"べる".to_string()));
+
+        let kata_kanji = tokenize_search("メモリ検索");
+        assert!(kata_kanji.contains(&"メモ".to_string()));
+        assert!(kata_kanji.contains(&"モリ".to_string()));
+        assert!(kata_kanji.contains(&"検索".to_string()));
+    }
+
+    #[test]
+    fn test_relative_date_resolution() {
+        assert_eq!(
+            resolve_relative_date_additive("昨日バグを直した", "2026-12-14"),
+            "昨日バグを直した [2026-12-13]"
+        );
+        assert_eq!(
+            resolve_relative_date_additive("明後日にリリース", "2026-12-14"),
+            "明後日にリリース [2026-12-16]"
+        );
+        assert_eq!(
+            resolve_relative_date_additive("3日前から動いている", "2026-12-14"),
+            "3日前から動いている [2026-12-11]"
+        );
+        assert_eq!(
+            resolve_relative_date_additive("Fixed 5 days ago", "2026-12-14"),
+            "Fixed 5 days ago [2026-12-09]"
+        );
+        assert_eq!(
+            resolve_relative_date_additive("Deploy in 2 days", "2026-12-14"),
+            "Deploy in 2 days [2026-12-16]"
+        );
+    }
 }
