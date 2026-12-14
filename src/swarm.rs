@@ -1,51 +1,184 @@
-//! Shared-weight Swarm execution (`Single`, `3/8` 8-agent, and `3/8/8` 64-agent 2-tier fractal)
-//! with `std::thread::scope` parallel execution and pluggable RL / Cosine consensus policies.
+//! Arbitrary-$N$ shared-weight Swarm execution (`N = 1 ..= ∞`) with linear-time $O(N \cdot E)$
+//! attention-free mutual communication, balanced ragged tree reduction, explicit $D$-tier
+//! hierarchies, `std::thread::scope` multi-threading, and size-invariant `RlConsensusMixer`.
 
 use crate::pnrlm4::{pack_utf8_to_pixels, sigmoid, AgentState, Pnrlm4Model, XorShift64, E};
 use crate::safetensors::SafeTensors;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwarmMode {
-    /// 1 agent (`3.42M`, `4 KB` state).
-    Single,
-    /// 8 agents (`3.42M x 8 = 27.36M` effective, `32 KB` state).
-    Swarm3x8,
-    /// 64 agents in 8 clusters x 8 agents (`3.42M x 64 = 218.88M` effective, `256 KB` state).
-    Swarm3x8x8,
+pub const DEFAULT_TREE_FANOUT: usize = 8;
+
+/// Defines how `N` shared-weight `minidora` instances organize and communicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwarmTopology {
+    /// Any integer `agents >= 1` reduced via a balanced multi-tier consensus tree of max `fanout`
+    /// (`fanout == 0` runs single-tier flat `N`-way mutual communication).
+    /// Even prime agent counts (e.g. `N = 17`, `N = 97`, `N = 100`) partition into balanced clusters
+    /// (`17 -> [6, 6, 5] -> 3 -> 1`) with zero 1-agent orphans.
+    AutoTree { agents: usize, fanout: usize },
+    /// Explicit multi-tier hierarchy `[f_1, f_2, ..., f_D]` where total agents `N = Π f_k`
+    /// (e.g. `[12, 5]` = 12 clusters of 5 agents = 60 agents; `[8, 8, 4]` = 256 agents).
+    ExplicitTiers(Vec<usize>),
 }
 
-impl SwarmMode {
-    pub fn parse(s: &str) -> Result<Self, String> {
+impl Default for SwarmTopology {
+    fn default() -> Self {
+        Self::AutoTree {
+            agents: 8,
+            fanout: DEFAULT_TREE_FANOUT,
+        }
+    }
+}
+
+impl SwarmTopology {
+    /// Parses flexible topology descriptors:
+    /// - `"single"` or `"1"` -> 1 agent
+    /// - Any integer `"N"` (e.g. `"5"`, `"17"`, `"100"`, `"512"`) -> `AutoTree { agents: N, fanout: 8 }`
+    /// - `"flat:N"` (e.g. `"flat:50"`) -> single-tier flat `N` agents (`fanout: 0`)
+    /// - `"auto:N"` or `"auto:N:F"` (e.g. `"auto:100:10"`) -> `AutoTree { agents: N, fanout: F }`
+    /// - Legacy aliases `"3/8"`, `"3x8"`, `"swarm-8"` -> 8 agents; `"3/8/8"`, `"3x8x8"`, `"swarm-64"` -> `[8, 8]`
+    /// - Arbitrary explicit tiers `"AxB..."` or `"tiers:A/B/..."` (e.g. `"12x5"`, `"4x4x4"`, `"tiers:10/6"`)
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return Err("empty swarm topology spec".into());
+        }
         match s {
-            "1" | "single" => Ok(Self::Single),
-            "8" | "3/8" | "3x8" | "swarm-8" => Ok(Self::Swarm3x8),
-            "64" | "3/8/8" | "3x8x8" | "swarm-64" => Ok(Self::Swarm3x8x8),
-            other => Err(format!(
-                "unknown swarm mode '{other}' (expected single, 3/8, or 3/8/8)"
-            )),
+            "single" => {
+                return Ok(Self::AutoTree {
+                    agents: 1,
+                    fanout: DEFAULT_TREE_FANOUT,
+                })
+            }
+            "3/8" | "3x8" | "swarm-8" => {
+                return Ok(Self::AutoTree {
+                    agents: 8,
+                    fanout: DEFAULT_TREE_FANOUT,
+                })
+            }
+            "3/8/8" | "3x8x8" | "swarm-64" => return Ok(Self::ExplicitTiers(vec![8, 8])),
+            _ => {}
+        }
+
+        if let Some(rest) = s.strip_prefix("flat:") {
+            let n = parse_pos_usize(rest, "flat agent count")?;
+            return Ok(Self::AutoTree {
+                agents: n,
+                fanout: 0,
+            });
+        }
+
+        if let Some(rest) = s.strip_prefix("auto:") {
+            if let Some((n_str, f_str)) = rest.split_once(':') {
+                let n = parse_pos_usize(n_str, "auto agent count")?;
+                let f = f_str
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid fanout '{f_str}'"))?;
+                return Ok(Self::AutoTree {
+                    agents: n,
+                    fanout: f,
+                });
+            }
+            let n = parse_pos_usize(rest, "auto agent count")?;
+            return Ok(Self::AutoTree {
+                agents: n,
+                fanout: DEFAULT_TREE_FANOUT,
+            });
+        }
+
+        // Plain integer `N` -> arbitrary N-agent AutoTree
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            let n = parse_pos_usize(s, "agent count")?;
+            return Ok(Self::AutoTree {
+                agents: n,
+                fanout: DEFAULT_TREE_FANOUT,
+            });
+        }
+
+        // Explicit `tiers:A/B/C` or `3/A/B/...` or `AxBxC`
+        let tier_body = if let Some(rest) = s.strip_prefix("tiers:") {
+            rest
+        } else if let Some(rest) = s.strip_prefix("3/") {
+            rest
+        } else {
+            s
+        };
+
+        let sep = if tier_body.contains('x') {
+            'x'
+        } else if tier_body.contains('/') {
+            '/'
+        } else {
+            return Err(format!(
+                "unrecognized swarm spec '{s}' (use an integer N, flat:N, auto:N:F, AxBxC, or tiers:A/B)"
+            ));
+        };
+
+        let mut factors = Vec::new();
+        for part in tier_body.split(sep) {
+            factors.push(parse_pos_usize(part, "tier factor")?);
+        }
+        if factors.is_empty() {
+            return Err(format!("no tier factors in '{s}'"));
+        }
+        if factors.len() == 1 {
+            return Ok(Self::AutoTree {
+                agents: factors[0],
+                fanout: DEFAULT_TREE_FANOUT,
+            });
+        }
+        Ok(Self::ExplicitTiers(factors))
+    }
+
+    pub fn with_agents_and_fanout(agents: usize, fanout: usize) -> Result<Self, String> {
+        if agents == 0 {
+            return Err("agent count must be >= 1".into());
+        }
+        Ok(Self::AutoTree { agents, fanout })
+    }
+
+    pub fn num_agents(&self) -> usize {
+        match self {
+            Self::AutoTree { agents, .. } => (*agents).max(1),
+            Self::ExplicitTiers(f) => f.iter().copied().product::<usize>().max(1),
         }
     }
 
-    pub fn num_agents(self) -> usize {
-        match self {
-            Self::Single => 1,
-            Self::Swarm3x8 => 8,
-            Self::Swarm3x8x8 => 64,
-        }
+    /// Number of top-level epistemic cohorts for distributing non-shared memory slots.
+    /// - For `ExplicitTiers([c_top, ...])`, assigns 1 memory slot per top-level cluster `c_top`
+    ///   (or across all `N` agents if there are more facts than clusters).
+    /// - For `AutoTree { agents, .. }`, scales up to `agents` distinct non-shared slots!
+    pub fn max_non_shared_slots(&self) -> usize {
+        self.num_agents()
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Single => "single",
-            Self::Swarm3x8 => "3/8",
-            Self::Swarm3x8x8 => "3/8/8",
+            Self::AutoTree { agents: 1, .. } => "single(1)".to_string(),
+            Self::AutoTree { agents, fanout: 0 } => format!("flat({agents})"),
+            Self::AutoTree { agents, fanout } => format!("auto({agents},fanout={fanout})"),
+            Self::ExplicitTiers(f) => {
+                let joined = f.iter().map(usize::to_string).collect::<Vec<_>>().join("x");
+                format!("tiers({joined}={})", self.num_agents())
+            }
         }
     }
+}
+
+fn parse_pos_usize(s: &str, what: &str) -> Result<usize, String> {
+    let v = s
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {what} '{s}'"))?;
+    if v == 0 {
+        return Err(format!("{what} must be >= 1"));
+    }
+    Ok(v)
 }
 
 #[derive(Clone, Debug)]
 pub struct SwarmConfig {
-    pub mode: SwarmMode,
+    pub topology: SwarmTopology,
     pub max_pixels: usize,
     pub temp: f32,
     pub topk: usize,
@@ -57,7 +190,7 @@ pub struct SwarmConfig {
 impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
-            mode: SwarmMode::Swarm3x8,
+            topology: SwarmTopology::default(),
             max_pixels: 64,
             temp: 0.30,
             topk: 20,
@@ -68,13 +201,14 @@ impl Default for SwarmConfig {
     }
 }
 
-/// Optional trainable RL / MARL 8-way consensus policy weights (`~132K` params).
-/// Can be reused fractally at both Tier 1 (8 agents -> 1 cluster) and Tier 2 (8 clusters -> global).
+/// Size-invariant trainable RL / MARL consensus policy (`131,328` params).
+/// Because parameters (`w_score`, `w_gate`, `w_msg`) operate per-vector against the group mean
+/// field, a single trained mixer generalizes across **any** group size `M >= 1` and any tree depth.
 #[derive(Clone, Debug)]
 pub struct RlConsensusMixer {
-    pub w_score: Vec<f32>, // (1, 256) agent salience scorer
-    pub w_gate: Vec<f32>,  // (256, 256) difference pull gate
-    pub w_msg: Vec<f32>,   // (256, 256) message projection
+    pub w_score: Vec<f32>, // (256,)
+    pub w_gate: Vec<f32>,  // (256, 256)
+    pub w_msg: Vec<f32>,   // (256, 256)
     pub temperature: f32,
 }
 
@@ -88,16 +222,25 @@ impl RlConsensusMixer {
         })
     }
 
-    pub fn fuse_eight(&self, group: &[[f32; E]; 8], rounds: usize) -> [f32; E] {
-        let mut cur = *group;
-        let mut weights = [0.125f32; 8];
+    /// Fuses an arbitrary-length slice of agent hidden states (`M >= 1`) in $O(M \cdot E^2)$ time.
+    pub fn fuse_slice(&self, group: &[[f32; E]], rounds: usize) -> [f32; E] {
+        let m = group.len();
+        if m == 0 {
+            return [0.0; E];
+        }
+        if m == 1 {
+            return group[0];
+        }
+
+        let mut cur: Vec<[f32; E]> = group.to_vec();
+        let mut weights = vec![1.0f32 / (m as f32); m];
+        let mut cent = vec![0.0f32; m];
+        let mut raw_s = vec![0.0f32; m];
 
         for _ in 0..rounds.max(1) {
-            // Compute learned policy salience + pairwise cosine centrality
-            let cent = cosine_centrality_8(&cur);
+            linear_time_cosine_centrality(&cur, &mut cent);
             let mut max_s = f32::NEG_INFINITY;
-            let mut raw_s = [0.0f32; 8];
-            for i in 0..8 {
+            for i in 0..m {
                 let mut pol_dot = 0.0f32;
                 for d in 0..E {
                     pol_dot += self.w_score[d] * cur[i][d];
@@ -108,18 +251,20 @@ impl RlConsensusMixer {
                 }
             }
             let mut w_sum = 0.0f32;
-            for i in 0..8 {
+            for i in 0..m {
                 weights[i] = (raw_s[i] - max_s).exp();
                 w_sum += weights[i];
             }
+            let inv_sum = 1.0 / w_sum.max(1e-6);
             for w in &mut weights {
-                *w /= w_sum.max(1e-6);
+                *w *= inv_sum;
             }
 
             let mut mean_field = [0.0f32; E];
-            for i in 0..8 {
+            for i in 0..m {
+                let wi = weights[i];
                 for d in 0..E {
-                    mean_field[d] += weights[i] * cur[i][d];
+                    mean_field[d] += wi * cur[i][d];
                 }
             }
 
@@ -133,10 +278,10 @@ impl RlConsensusMixer {
                 msg_proj[r] = acc.tanh();
             }
 
-            for i in 0..8 {
+            for item in cur.iter_mut() {
                 let mut diff = [0.0f32; E];
                 for d in 0..E {
-                    diff[d] = mean_field[d] - cur[i][d];
+                    diff[d] = mean_field[d] - item[d];
                 }
                 for r in 0..E {
                     let row = &self.w_gate[r * E..(r + 1) * E];
@@ -145,29 +290,39 @@ impl RlConsensusMixer {
                         g_acc += row[c] * diff[c];
                     }
                     let gate = sigmoid(g_acc);
-                    cur[i][r] += 0.35 * gate * msg_proj[r];
+                    item[r] += 0.35 * gate * msg_proj[r];
                 }
             }
         }
 
         let mut out = [0.0f32; E];
-        for i in 0..8 {
+        for i in 0..m {
+            let wi = weights[i];
             for d in 0..E {
-                out[d] += weights[i] * cur[i][d];
+                out[d] += wi * cur[i][d];
             }
         }
         out
     }
 }
 
-/// Zero-shot attention-free 8-way mutual communication via pairwise cosine centrality.
-/// Suppresses outlier single-agent byte/kanji hallucinations without extra parameters.
-pub fn zero_shot_fuse_eight(group: &[[f32; E]; 8], rounds: usize) -> [f32; E] {
-    let mut cur = *group;
-    let mut weights = [0.125f32; 8];
+/// Zero-shot attention-free mutual communication for **any** slice length `M >= 1` in strictly
+/// linear $O(M \cdot E)$ time per round.
+pub fn zero_shot_fuse_slice(group: &[[f32; E]], rounds: usize) -> [f32; E] {
+    let m = group.len();
+    if m == 0 {
+        return [0.0; E];
+    }
+    if m == 1 {
+        return group[0];
+    }
+
+    let mut cur: Vec<[f32; E]> = group.to_vec();
+    let mut weights = vec![1.0f32 / (m as f32); m];
+    let mut cent = vec![0.0f32; m];
 
     for _ in 0..rounds.max(1) {
-        let cent = cosine_centrality_8(&cur);
+        linear_time_cosine_centrality(&cur, &mut cent);
         let mut max_c = f32::NEG_INFINITY;
         for &c in &cent {
             if c > max_c {
@@ -175,61 +330,91 @@ pub fn zero_shot_fuse_eight(group: &[[f32; E]; 8], rounds: usize) -> [f32; E] {
             }
         }
         let mut sum = 0.0f32;
-        for i in 0..8 {
+        for i in 0..m {
             weights[i] = (4.0 * (cent[i] - max_c)).exp();
             sum += weights[i];
         }
+        let inv_sum = 1.0 / sum.max(1e-6);
         for w in &mut weights {
-            *w /= sum.max(1e-6);
+            *w *= inv_sum;
         }
 
         let mut field = [0.0f32; E];
-        for i in 0..8 {
+        for i in 0..m {
+            let wi = weights[i];
             for d in 0..E {
-                field[d] += weights[i] * cur[i][d];
+                field[d] += wi * cur[i][d];
             }
         }
-        for i in 0..8 {
+        for item in cur.iter_mut() {
             for d in 0..E {
-                cur[i][d] = 0.65 * cur[i][d] + 0.35 * field[d];
+                item[d] = 0.65 * item[d] + 0.35 * field[d];
             }
         }
     }
 
     let mut out = [0.0f32; E];
-    for i in 0..8 {
+    for i in 0..m {
+        let wi = weights[i];
         for d in 0..E {
-            out[d] += weights[i] * cur[i][d];
+            out[d] += wi * cur[i][d];
         }
     }
     out
 }
 
-fn cosine_centrality_8(vecs: &[[f32; E]; 8]) -> [f32; 8] {
-    let mut unit = [[0.0f32; E]; 8];
-    for i in 0..8 {
+/// Computes exact average pairwise cosine similarity $\frac{1}{M}\sum_{j=0}^{M-1} \langle u_i, u_j \rangle$
+/// in $O(M \cdot E)$ linear time using the algebraic identity $\langle u_i, \frac{1}{M}\sum_j u_j \rangle$.
+pub fn linear_time_cosine_centrality(vecs: &[[f32; E]], out_cent: &mut [f32]) {
+    let m = vecs.len();
+    debug_assert_eq!(out_cent.len(), m);
+    if m == 0 {
+        return;
+    }
+    let inv_m = 1.0f32 / (m as f32);
+    let mut mean_unit = [0.0f32; E];
+    let mut inv_norms = vec![0.0f32; m];
+
+    for (i, v) in vecs.iter().enumerate() {
         let mut norm_sq = 0.0f32;
-        for d in 0..E {
-            norm_sq += vecs[i][d] * vecs[i][d];
+        for &x in v.iter() {
+            norm_sq += x * x;
         }
         let inv = 1.0 / (norm_sq.sqrt() + 1e-6);
+        inv_norms[i] = inv;
+        let scaled = inv * inv_m;
         for d in 0..E {
-            unit[i][d] = vecs[i][d] * inv;
+            mean_unit[d] += v[d] * scaled;
         }
     }
-    let mut cent = [0.0f32; 8];
-    for i in 0..8 {
-        let mut s = 0.0f32;
-        for j in 0..8 {
-            let mut dot = 0.0f32;
-            for d in 0..E {
-                dot += unit[i][d] * unit[j][d];
-            }
-            s += dot;
+
+    for (i, v) in vecs.iter().enumerate() {
+        let inv = inv_norms[i];
+        let mut dot = 0.0f32;
+        for d in 0..E {
+            dot += (v[d] * inv) * mean_unit[d];
         }
-        cent[i] = s * 0.125;
+        out_cent[i] = dot;
     }
-    cent
+}
+
+/// Computes balanced contiguous cluster ranges `(start, end)` when reducing `n` items with max
+/// group size `fanout`. E.g. `n = 17, fanout = 8` -> `[(0, 6), (6, 12), (12, 17)]` (sizes 6, 6, 5).
+pub fn balanced_cluster_ranges(n: usize, fanout: usize) -> Vec<(usize, usize)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if fanout == 0 || n <= fanout {
+        return vec![(0, n)];
+    }
+    let num_groups = (n + fanout - 1) / fanout;
+    (0..num_groups)
+        .map(|g| {
+            let start = (g * n) / num_groups;
+            let end = ((g + 1) * n) / num_groups;
+            (start, end)
+        })
+        .collect()
 }
 
 pub struct SwarmEngine<'a> {
@@ -242,66 +427,107 @@ impl<'a> SwarmEngine<'a> {
         Self { model, rl_mixer }
     }
 
-    fn fuse_8(&self, group: &[[f32; E]; 8], rounds: usize) -> [f32; E] {
+    #[inline]
+    pub fn fuse_slice(&self, group: &[[f32; E]], rounds: usize) -> [f32; E] {
         if let Some(rl) = self.rl_mixer {
-            rl.fuse_eight(group, rounds)
+            rl.fuse_slice(group, rounds)
         } else {
-            zero_shot_fuse_eight(group, rounds)
+            zero_shot_fuse_slice(group, rounds)
         }
     }
 
-    fn consensus(&self, mode: SwarmMode, x_agents: &[[f32; E]], rounds: usize) -> [f32; E] {
-        match mode {
-            SwarmMode::Single => x_agents[0],
-            SwarmMode::Swarm3x8 => {
-                let mut g = [[0.0f32; E]; 8];
-                g.copy_from_slice(&x_agents[..8]);
-                self.fuse_8(&g, rounds)
-            }
-            SwarmMode::Swarm3x8x8 => {
-                // Fractal 2-tier consensus: 8 clusters x 8 agents -> 8 cluster reps -> 1 global consensus
-                let mut tier1 = [[0.0f32; E]; 8];
-                for c in 0..8 {
-                    let mut sub = [[0.0f32; E]; 8];
-                    sub.copy_from_slice(&x_agents[c * 8..(c + 1) * 8]);
-                    tier1[c] = self.fuse_8(&sub, rounds);
+    /// Reduces an arbitrary number of agent states `x_agents` (`N >= 1`) into a single consensus
+    /// vector according to `topology`.
+    pub fn consensus(
+        &self,
+        topology: &SwarmTopology,
+        x_agents: &[[f32; E]],
+        rounds: usize,
+    ) -> [f32; E] {
+        if x_agents.is_empty() {
+            return [0.0; E];
+        }
+        if x_agents.len() == 1 {
+            return x_agents[0];
+        }
+
+        match topology {
+            SwarmTopology::AutoTree { fanout, .. } => {
+                if *fanout == 0 || x_agents.len() <= *fanout {
+                    return self.fuse_slice(x_agents, rounds);
                 }
-                self.fuse_8(&tier1, rounds)
+                let mut current: Vec<[f32; E]> = x_agents.to_vec();
+                while current.len() > 1 {
+                    let ranges = balanced_cluster_ranges(current.len(), *fanout);
+                    if ranges.len() == 1 {
+                        return self.fuse_slice(&current, rounds);
+                    }
+                    let mut next_level = Vec::with_capacity(ranges.len());
+                    for (start, end) in ranges {
+                        next_level.push(self.fuse_slice(&current[start..end], rounds));
+                    }
+                    current = next_level;
+                }
+                current[0]
+            }
+            SwarmTopology::ExplicitTiers(factors) => {
+                // Bottom-up reduction from last factor to first factor:
+                // e.g. factors = [12, 5] (60 agents): first fuse 12 groups of 5 -> 12 reps, then fuse 12 -> 1.
+                let mut current: Vec<[f32; E]> = x_agents.to_vec();
+                for &group_size in factors.iter().rev() {
+                    if current.len() <= 1 {
+                        break;
+                    }
+                    let gs = group_size.max(1);
+                    if gs == 1 {
+                        continue;
+                    }
+                    let mut next_level = Vec::with_capacity((current.len() + gs - 1) / gs);
+                    for chunk in current.chunks(gs) {
+                        next_level.push(self.fuse_slice(chunk, rounds));
+                    }
+                    current = next_level;
+                }
+                if current.len() > 1 {
+                    self.fuse_slice(&current, rounds)
+                } else {
+                    current[0]
+                }
             }
         }
     }
 
-    /// Generates a response where each agent (or cluster in `3/8/8`) is first pre-conditioned on
-    /// its own **non-shared private context** (`private_contexts[i % len]`), followed by the shared
-    /// query prompt, exchanging ONLY final-layer hidden states `x_last` during autoregressive decoding.
+    /// Generates a response using **any** number of agents `N >= 1` (`cfg.topology.num_agents()`).
+    /// Non-shared `private_contexts` are evenly partitioned across all `N` agents into balanced
+    /// cohorts, with 1 deterministic anchor agent (`noise = 0.0`) per cohort and scaled stochastic
+    /// exploration across sibling agents.
     pub fn generate_with_non_shared_contexts(
         &self,
         private_contexts: &[String],
         shared_prompt: &str,
         cfg: &SwarmConfig,
     ) -> String {
-        let b = cfg.mode.num_agents();
+        let b = cfg.topology.num_agents();
         let mut states = vec![AgentState::new(); b];
         let mut x_last = vec![[0.0f32; E]; b];
 
         let (prompt_pixels, remainder) = pack_utf8_to_pixels(shared_prompt.as_bytes());
-        let noise = if b == 1 { 0.0 } else { cfg.noise };
-
-        // Parallel initialization across agents / clusters via std::thread::scope
         let hw_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(8);
+            .min(b)
+            .min(32);
 
         if b == 1 || hw_threads <= 1 {
             for ag in 0..b {
                 init_single_agent(
                     self.model,
                     ag,
+                    b,
                     &mut states[ag],
                     private_contexts,
                     &prompt_pixels,
-                    noise,
+                    cfg.noise,
                     cfg.seed,
                     &mut x_last[ag],
                 );
@@ -324,10 +550,11 @@ impl<'a> SwarmEngine<'a> {
                             init_single_agent(
                                 model,
                                 base_ag + local_i,
+                                b,
                                 st,
                                 private_contexts,
                                 p_px,
-                                noise,
+                                cfg.noise,
                                 cfg.seed,
                                 xl,
                             );
@@ -337,10 +564,11 @@ impl<'a> SwarmEngine<'a> {
             });
         }
 
-        let mut x_cons = self.consensus(cfg.mode, &x_last, cfg.comm_rounds);
+        let mut x_cons = self.consensus(&cfg.topology, &x_last, cfg.comm_rounds);
         let mut h_normed = self.model.apply_final_norm(&x_cons);
         let mut rng = XorShift64::new(cfg.seed);
         let mut gen_bytes = Vec::with_capacity(cfg.max_pixels * 3);
+        let n_slots = private_contexts.len();
 
         for step in 0..cfg.max_pixels {
             let forced = if step == 0 { remainder } else { &[] };
@@ -357,9 +585,14 @@ impl<'a> SwarmEngine<'a> {
             let step_seed = cfg.seed.wrapping_add(((step + 1) as u64) * 104_729);
             if b == 1 || hw_threads <= 1 {
                 for ag in 0..b {
-                    x_last[ag] =
-                        self.model
-                            .step_pixel_unscaled(rgb, &mut states[ag], noise, step_seed, ag);
+                    let ag_noise = agent_noise_schedule(ag, b, n_slots, cfg.noise);
+                    x_last[ag] = self.model.step_pixel_unscaled(
+                        rgb,
+                        &mut states[ag],
+                        ag_noise,
+                        step_seed,
+                        ag,
+                    );
                 }
             } else {
                 let chunk_size = (b + hw_threads - 1) / hw_threads;
@@ -371,19 +604,21 @@ impl<'a> SwarmEngine<'a> {
                     {
                         let base_ag = chunk_idx * chunk_size;
                         let model = self.model;
+                        let base_noise = cfg.noise;
                         s.spawn(move || {
                             for (local_i, (st, xl)) in
                                 st_chunk.iter_mut().zip(xl_chunk.iter_mut()).enumerate()
                             {
                                 let ag = base_ag + local_i;
-                                *xl = model.step_pixel_unscaled(rgb, st, noise, step_seed, ag);
+                                let ag_noise = agent_noise_schedule(ag, b, n_slots, base_noise);
+                                *xl = model.step_pixel_unscaled(rgb, st, ag_noise, step_seed, ag);
                             }
                         });
                     }
                 });
             }
 
-            x_cons = self.consensus(cfg.mode, &x_last, cfg.comm_rounds);
+            x_cons = self.consensus(&cfg.topology, &x_last, cfg.comm_rounds);
             h_normed = self.model.apply_final_norm(&x_cons);
         }
 
@@ -393,36 +628,86 @@ impl<'a> SwarmEngine<'a> {
     }
 }
 
+/// Assigns agent `ag` in a swarm of size `total_agents` to a balanced non-shared slot index
+/// `0..n_slots` plus its intra-cohort rank `rank_in_cohort`.
+#[inline]
+pub fn assign_agent_cohort(
+    ag: usize,
+    total_agents: usize,
+    n_slots: usize,
+) -> (usize, usize, usize) {
+    if n_slots == 0 || total_agents == 0 {
+        return (0, ag, total_agents.max(1));
+    }
+    if total_agents <= n_slots {
+        // Each agent holds a distinct slot (slots were pre-merged down to `total_agents` buckets)
+        return (ag % n_slots, 0, 1);
+    }
+    // Contiguous balanced cohort mapping so spatially adjacent agents belong to the same memory
+    // cohort (aligning naturally with bottom-up tree reduction!)
+    let slot = (ag * n_slots) / total_agents;
+    let cohort_start = (slot * total_agents + n_slots - 1) / n_slots;
+    let next_start = (((slot + 1) * total_agents + n_slots - 1) / n_slots).max(cohort_start + 1);
+    let rank = ag.saturating_sub(cohort_start);
+    let cohort_len = next_start - cohort_start;
+    (slot, rank, cohort_len)
+}
+
+/// Schedules exploration noise across arbitrary `total_agents`:
+/// - Single agent (`total_agents == 1`): `0.0`
+/// - Multi-agent: rank 0 of each cohort runs `0.0` (deterministic anchor) when `cohort_len >= 2`,
+///   while sibling ranks sweep smoothly from `0.6 * base_noise` to `1.4 * base_noise`.
+#[inline]
+pub fn agent_noise_schedule(
+    ag: usize,
+    total_agents: usize,
+    n_slots: usize,
+    base_noise: f32,
+) -> f32 {
+    if total_agents <= 1 || base_noise <= 0.0 {
+        return 0.0;
+    }
+    let (_, rank, cohort_len) = assign_agent_cohort(ag, total_agents, n_slots.max(1));
+    if cohort_len <= 1 {
+        return base_noise;
+    }
+    if rank == 0 {
+        return 0.0;
+    }
+    if cohort_len == 2 {
+        return base_noise;
+    }
+    let frac = ((rank - 1) as f32) / ((cohort_len - 2) as f32);
+    base_noise * (0.6 + 0.8 * frac)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn init_single_agent(
     model: &Pnrlm4Model,
     ag: usize,
+    total_agents: usize,
     state: &mut AgentState,
     private_contexts: &[String],
     prompt_pixels: &[[u8; 3]],
-    noise: f32,
+    base_noise: f32,
     seed: u64,
     out_x_last: &mut [f32; E],
 ) {
-    // In 3/8/8 mode, cluster `c = ag / 8` holds fact slot `c`, while the 8 intra-cluster agents
-    // explore 8 stochastic trajectories over that cluster's fact!
-    let slot = if private_contexts.len() > 8 {
-        ag % private_contexts.len()
-    } else if !private_contexts.is_empty() {
-        let cluster_or_agent = if ag >= 8 { ag / 8 } else { ag };
-        cluster_or_agent % private_contexts.len()
-    } else {
-        0
-    };
+    let n_slots = private_contexts.len();
+    let ag_noise = agent_noise_schedule(ag, total_agents, n_slots, base_noise);
 
-    if !private_contexts.is_empty() && !private_contexts[slot].is_empty() {
-        let (ctx_px, _) = pack_utf8_to_pixels(private_contexts[slot].as_bytes());
-        model.encode_pixels_unscaled(&ctx_px, state, noise * 0.5, seed.wrapping_add(17), ag);
+    if n_slots > 0 {
+        let (slot, _, _) = assign_agent_cohort(ag, total_agents, n_slots);
+        if !private_contexts[slot].is_empty() {
+            let (ctx_px, _) = pack_utf8_to_pixels(private_contexts[slot].as_bytes());
+            model.encode_pixels_unscaled(&ctx_px, state, ag_noise * 0.5, seed.wrapping_add(17), ag);
+        }
     }
 
-    // When no distinct private contexts exist, stagger initial offset slightly to break symmetry
-    let start_offset = if private_contexts.is_empty() && ag > 0 && prompt_pixels.len() > 6 {
-        (ag % 4).min(prompt_pixels.len() - 5)
+    // When no private contexts exist, stagger initial window offset across agents to break symmetry
+    let start_offset = if n_slots == 0 && ag > 0 && prompt_pixels.len() > 6 {
+        let max_shift = (prompt_pixels.len() - 5).min(6);
+        ag % (max_shift + 1)
     } else {
         0
     };
@@ -430,7 +715,7 @@ fn init_single_agent(
     *out_x_last = model.encode_pixels_unscaled(
         &prompt_pixels[start_offset..],
         state,
-        noise,
+        ag_noise,
         seed.wrapping_add(313),
         ag,
     );

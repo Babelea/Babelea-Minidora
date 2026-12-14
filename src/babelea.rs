@@ -1,5 +1,6 @@
 //! Native bridge to Babelea (`babelea pipe` JSONL stream) routed through the
-//! Neveremem 100-token unlabeled compressor and `U4` `[EVIDENCE: INSUFFICIENT]` gate.
+//! Neveremem 100-token unlabeled compressor, dynamic $N$-agent slot partitioning,
+//! and `U4` `[EVIDENCE: INSUFFICIENT]` gate.
 
 use crate::neveremem::{compress_raw_pack_to_budget, DEFAULT_NEVEREMEM_BUDGET};
 use crate::swarm::{SwarmConfig, SwarmEngine};
@@ -17,8 +18,8 @@ pub struct BabeleaPipeRecord {
     pub tokens: usize,
 }
 
-/// Distills a pack into up to `max_slots` (default 8) Neveremem-compliant unlabeled non-shared
-/// agent slots capped strictly at `budget_tokens` (default `100` tokens total across all 8 slots).
+/// Distills a pack into up to `max_slots` (scaled dynamically to `N` agents) Neveremem-compliant
+/// unlabeled non-shared agent slots capped strictly at `budget_tokens` (default `100` tokens).
 pub fn split_pack_into_non_shared_slots_with_budget(
     pack: &str,
     query: &str,
@@ -27,7 +28,7 @@ pub fn split_pack_into_non_shared_slots_with_budget(
 ) -> (Vec<String>, usize) {
     let inj = compress_raw_pack_to_budget(pack, query, budget_tokens);
     let used = inj.used_tokens;
-    (inj.to_non_shared_swarm_slots(max_slots), used)
+    (inj.to_non_shared_swarm_slots(max_slots.max(1)), used)
 }
 
 pub fn split_pack_into_non_shared_slots(pack: &str, max_slots: usize) -> Vec<String> {
@@ -41,7 +42,7 @@ pub fn is_gated_insufficient(pack: &str, confidence: &str) -> bool {
 }
 
 /// Answers a query grounded on a pack compressed through the Neveremem `<= budget_tokens` (100-token)
-/// unlabeled engine and distributed across non-shared Swarm slots.
+/// unlabeled engine and distributed across up to `cfg.topology.max_non_shared_slots()` non-shared slots.
 pub fn answer_babelea_pack_with_budget(
     engine: &SwarmEngine<'_>,
     query: &str,
@@ -53,8 +54,9 @@ pub fn answer_babelea_pack_with_budget(
     if is_gated_insufficient(pack, confidence) {
         return (DEFAULT_ABSTENTION_JA.to_string(), true, 0);
     }
+    let max_slots = cfg.topology.max_non_shared_slots();
     let (slots, used_toks) =
-        split_pack_into_non_shared_slots_with_budget(pack, query, 8, budget_tokens);
+        split_pack_into_non_shared_slots_with_budget(pack, query, max_slots, budget_tokens);
     let shared_prompt = format!("{query}  \n### アシスタント:\n");
     let answer = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, cfg);
     (answer, false, used_toks)

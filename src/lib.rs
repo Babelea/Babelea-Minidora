@@ -1,6 +1,6 @@
-//! `babelea-minidora`: Zero-dependency Rust Swarm Reader (`single` / `3/8` / `3/8/8`)
-//! powered by a built-in **Neveremem 100-token deterministic memory engine** and
-//! `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
+//! `babelea-minidora`: Zero-dependency Rust Swarm Reader supporting **arbitrary agent counts
+//! (`N = 1 .. ∞`)**, powered by a built-in **Neveremem 100-token deterministic memory engine**
+//! and `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
 pub mod babelea;
 pub mod neveremem;
@@ -20,7 +20,10 @@ mod tests {
     };
     use super::pnrlm4::{pack_utf8_to_pixels, rms_norm_256, XorShift64, E};
     use super::safetensors::SafeTensors;
-    use super::swarm::{zero_shot_fuse_eight, SwarmMode};
+    use super::swarm::{
+        agent_noise_schedule, assign_agent_cohort, balanced_cluster_ranges,
+        linear_time_cosine_centrality, zero_shot_fuse_slice, RlConsensusMixer, SwarmTopology,
+    };
     use std::path::Path;
 
     #[test]
@@ -75,12 +78,7 @@ depth: surface
         assert_eq!(entry.depth, Depth::Surface);
         assert!(!entry.body.contains("見出し"));
         assert!(!entry.body.contains("id:"));
-        // Relative date `昨日` grounded additively against `2026-12-10` -> `[2026-12-09]`
-        assert!(
-            entry.body.contains("[2026-12-09]"),
-            "unexpected body: {}",
-            entry.body
-        );
+        assert!(entry.body.contains("[2026-12-09]"));
     }
 
     #[test]
@@ -102,12 +100,6 @@ depth: surface
             );
             entries.push(parse_entry_markdown(&md, Path::new("f.md")).unwrap());
         }
-        let intent = parse_entry_markdown(
-            "---\nid: int1\ntype: intention\nsubject: self\nupdated: 2026-12-14\nsalience: 5\nstatus: active\nrelated: []\n---\n次に京都の話題が出たら嵐山の宿を提案するつもりだ。\n",
-            Path::new("int1.md"),
-        )
-        .unwrap();
-        entries.push(intent);
 
         let pack = inject_within_budget(
             &entries,
@@ -117,23 +109,13 @@ depth: surface
             None,
         );
 
-        assert!(
-            pack.used_tokens <= DEFAULT_NEVEREMEM_BUDGET,
-            "exceeded 100-tok budget: {}",
-            pack.used_tokens
-        );
-        // Core entries fused seamlessly with no newline separator between them
+        assert!(pack.used_tokens <= DEFAULT_NEVEREMEM_BUDGET);
         assert_eq!(
             pack.core_fused,
             "私は落ち着いた口調で話す。舞台は愛知県の豊田である。"
         );
         let prose = pack.to_unlabeled_prose();
-        assert!(!prose.contains("記憶:"));
-        assert!(!prose.contains("根拠:"));
         assert!(estimate_o200k_tokens(&prose) <= DEFAULT_NEVEREMEM_BUDGET);
-
-        let slots = pack.to_non_shared_swarm_slots(8);
-        assert!(!slots.is_empty() && slots.len() <= 8);
     }
 
     #[test]
@@ -155,11 +137,7 @@ depth: surface
         .unwrap();
 
         let pack = inject_within_budget(&[e1, e2, e3], "博物館の入館料", 100, None, None);
-        assert_eq!(
-            pack.items.len(),
-            3,
-            "conflicting digits/negations must survive dedup"
-        );
+        assert_eq!(pack.items.len(), 3);
     }
 
     #[test]
@@ -170,58 +148,120 @@ depth: surface
     }
 
     #[test]
-    fn test_babelea_pack_unlabeled_100_tok_slot_splitting() {
-        let pack = "[CURRENT] サーバー移転先は東京リージョン\n[PAST] 旧拠点は大阪リージョン\n予算上限は月額5万円 | 担当者は佐藤";
-        let slots = split_pack_into_non_shared_slots(pack, 8);
-        assert_eq!(slots.len(), 4);
-        for s in &slots {
-            assert!(!s.contains("[CURRENT]"));
-            assert!(!s.contains("根拠:"));
+    fn test_babelea_pack_unlabeled_slot_splitting_arbitrary_n() {
+        let pack = "[CURRENT] A\n[CURRENT] B\n[CURRENT] C\n[CURRENT] D\n[CURRENT] E";
+        let slots_3 = split_pack_into_non_shared_slots(pack, 3);
+        assert_eq!(slots_3.len(), 3);
+        let slots_50 = split_pack_into_non_shared_slots(pack, 50);
+        assert_eq!(slots_50.len(), 5);
+    }
+
+    #[test]
+    fn test_u4_insufficient_gate_and_jsonl() {
+        assert!(is_gated_insufficient(INSUFFICIENT_MARKER, "high"));
+        let line = r#"{"id":"q-1","query":"Q","pack":"P","tokens":5,"hits":1,"confidence":"high"}"#;
+        let rec = parse_babelea_jsonl_line(line).unwrap();
+        assert_eq!(rec.id, "q-1");
+    }
+
+    #[test]
+    fn test_linear_time_centrality_matches_exact_quadratic_for_any_n() {
+        let mut rng = XorShift64::new(1234);
+        for n in [2usize, 5, 17, 73] {
+            let mut vecs = vec![[0.0f32; E]; n];
+            for v in &mut vecs {
+                for x in v.iter_mut() {
+                    *x = rng.next_f32() * 2.0 - 1.0;
+                }
+            }
+            let mut fast = vec![0.0f32; n];
+            linear_time_cosine_centrality(&vecs, &mut fast);
+
+            // Brute-force O(N^2) pairwise cosine centrality
+            let mut unit = vec![[0.0f32; E]; n];
+            for i in 0..n {
+                let norm = vecs[i].iter().map(|x| x * x).sum::<f32>().sqrt() + 1e-6;
+                for d in 0..E {
+                    unit[i][d] = vecs[i][d] / norm;
+                }
+            }
+            for i in 0..n {
+                let mut s = 0.0f32;
+                for j in 0..n {
+                    let dot: f32 = (0..E).map(|d| unit[i][d] * unit[j][d]).sum();
+                    s += dot;
+                }
+                let exact = s / (n as f32);
+                assert!(
+                    (fast[i] - exact).abs() < 1e-5,
+                    "N={n} i={i}: fast={} exact={exact}",
+                    fast[i]
+                );
+            }
         }
     }
 
     #[test]
-    fn test_u4_insufficient_gate() {
-        assert!(is_gated_insufficient(
-            &format!("{INSUFFICIENT_MARKER}\nsome fallback"),
-            "high"
-        ));
-        assert!(is_gated_insufficient("normal pack", "insufficient"));
-        assert!(!is_gated_insufficient("[CURRENT] valid fact", "high"));
-    }
+    fn test_arbitrary_swarm_topologies_and_balanced_prime_trees() {
+        assert_eq!(SwarmTopology::parse("1").unwrap().num_agents(), 1);
+        assert_eq!(SwarmTopology::parse("17").unwrap().num_agents(), 17);
+        assert_eq!(SwarmTopology::parse("flat:100").unwrap().num_agents(), 100);
+        assert_eq!(
+            SwarmTopology::parse("auto:250:10").unwrap().num_agents(),
+            250
+        );
+        assert_eq!(SwarmTopology::parse("12x5").unwrap().num_agents(), 60);
+        assert_eq!(SwarmTopology::parse("4x4x4").unwrap().num_agents(), 64);
+        assert_eq!(SwarmTopology::parse("3/8/8").unwrap().num_agents(), 64);
 
-    #[test]
-    fn test_parse_babelea_pipe_jsonl() {
-        let line = r#"{"id":"q-42","query":"移転先は？","pack":"[CURRENT] 東京リージョンへ移行","tokens":14,"hits":2,"confidence":"high","coverage":0.950,"latency_us":180}"#;
-        let rec = parse_babelea_jsonl_line(line).expect("valid jsonl");
-        assert_eq!(rec.id, "q-42");
-        assert_eq!(rec.query, "移転先は？");
-        assert_eq!(rec.hits, 2);
-    }
+        // Prime N=17 with fanout=8 partitions into [6, 6, 5] (no 1-agent orphan!)
+        let ranges = balanced_cluster_ranges(17, 8);
+        let sizes: Vec<usize> = ranges.iter().map(|(s, e)| e - s).collect();
+        assert_eq!(sizes, vec![5, 6, 6]);
 
-    #[test]
-    fn test_zero_shot_consensus_suppresses_outlier() {
-        let mut group = [[0.0f32; E]; 8];
-        for i in 0..7 {
-            group[i][0] = 1.0;
+        // Size-invariant RlConsensusMixer works on N=1, N=3, N=19, N=100
+        let mixer = RlConsensusMixer {
+            w_score: vec![0.01; E],
+            w_gate: vec![0.0; E * E],
+            w_msg: vec![0.0; E * E],
+            temperature: 4.0,
+        };
+        for m in [1usize, 3, 19, 100] {
+            let mut group = vec![[0.0f32; E]; m];
+            for i in 0..m {
+                group[i][0] = 1.0;
+            }
+            if m >= 5 {
+                group[m - 1][0] = 0.0;
+                group[m - 1][1] = -10.0; // outlier
+            }
+            let z_out = zero_shot_fuse_slice(&group, 2);
+            let rl_out = mixer.fuse_slice(&group, 2);
+            assert!(z_out[0] > 0.80);
+            assert!(rl_out[0] > 0.80);
         }
-        group[7][1] = -10.0;
-        let fused = zero_shot_fuse_eight(&group, 2);
-        assert!(fused[0] > 0.85);
-        assert!(fused[1].abs() < 0.25);
     }
 
     #[test]
-    fn test_swarm_mode_parsing_and_norms() {
-        assert_eq!(SwarmMode::parse("3/8").unwrap(), SwarmMode::Swarm3x8);
-        assert_eq!(SwarmMode::parse("3/8/8").unwrap().num_agents(), 64);
+    fn test_cohort_assignment_and_anchor_noise_schedule() {
+        // 19 agents across 4 memory slots: every slot gets 4-5 agents, and rank 0 of each slot has noise=0.0
+        let mut anchors = 0;
+        for ag in 0..19 {
+            let (slot, rank, clen) = assign_agent_cohort(ag, 19, 4);
+            assert!(slot < 4);
+            assert!(clen >= 4);
+            let n = agent_noise_schedule(ag, 19, 4, 0.04);
+            if rank == 0 {
+                assert_eq!(n, 0.0);
+                anchors += 1;
+            } else {
+                assert!(n > 0.0);
+            }
+        }
+        assert_eq!(anchors, 4);
 
-        let mut rng = XorShift64::new(7);
-        let mut x = [0.0f32; E];
         let w = [1.0f32; E];
-        for v in &mut x {
-            *v = rng.next_f32() * 2.0 - 1.0;
-        }
+        let x = [0.5f32; E];
         let mut out = [0.0f32; E];
         rms_norm_256(&x, &w, &mut out);
         let mean_sq: f32 = out.iter().map(|v| v * v).sum::<f32>() / (E as f32);

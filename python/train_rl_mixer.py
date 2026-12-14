@@ -1,8 +1,9 @@
-"""GRPO / MARL trainer for the 8-way `RlConsensusMixer` (~131K params) on Babelea packs.
+"""Size-invariant GRPO / MARL trainer for `RlConsensusMixer` (~131K params).
 
-Freezes `summerAIO/minidora` (3.42M) and trains only `w_score` (256), `w_gate` (256x256),
-and `w_msg` (256x256) using Group Relative Policy Optimization (GRPO) rewarded by character/token F1
-and `[EVIDENCE: INSUFFICIENT]` abstention accuracy, exporting `rl_mixer.safetensors` for Rust inference.
+Because `w_score` (256), `w_gate` (256x256), and `w_msg` (256x256) operate per-agent against
+the $O(M \\cdot E)$ group mean field, training with randomized swarm sizes `M in {2, 3, 5, 8, 16, 32}`
+produces a single `.safetensors` policy that scales zero-shot to **any** agent count `N = 1 .. ∞`
+(flat or multi-tier balanced tree) in the Rust `babelea-minidora` runtime.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from transformers import AutoModel
 
 
 class RlConsensusMixerTorch(nn.Module):
-    """Exact PyTorch counterpart to `babelea_minidora::swarm::RlConsensusMixer` in Rust."""
+    """Exact size-invariant PyTorch counterpart to `babelea_minidora::swarm::RlConsensusMixer`."""
 
     def __init__(self, hidden_size: int = 256, temperature: float = 4.0):
         super().__init__()
@@ -30,14 +31,18 @@ class RlConsensusMixerTorch(nn.Module):
         self.w_msg = nn.Parameter(torch.randn(hidden_size, hidden_size) * (hidden_size**-0.5))
 
     def forward(self, group: torch.Tensor, rounds: int = 2) -> torch.Tensor:
-        # group: (..., 8, 256)
+        # group: (..., M, 256) for ANY arbitrary integer M >= 1
+        if group.size(-2) == 1:
+            return group.squeeze(-2)
         cur = group
         weights = None
         for _ in range(max(1, rounds)):
             unit = F.normalize(cur, dim=-1, eps=1e-6)
-            cent = torch.matmul(unit, unit.transpose(-1, -2)).mean(dim=-1)  # (..., 8)
-            pol = torch.matmul(cur, self.w_score)  # (..., 8)
-            weights = F.softmax(self.temperature * cent + pol, dim=-1).unsqueeze(-1)  # (..., 8, 1)
+            # Linear-time O(M * E) exact pairwise cosine centrality: <u_i, mean_j u_j>
+            mean_unit = unit.mean(dim=-2, keepdim=True)  # (..., 1, 256)
+            cent = (unit * mean_unit).sum(dim=-1)        # (..., M)
+            pol = torch.matmul(cur, self.w_score)        # (..., M)
+            weights = F.softmax(self.temperature * cent + pol, dim=-1).unsqueeze(-1)  # (..., M, 1)
             mean_field = (cur * weights).sum(dim=-2, keepdim=True)  # (..., 1, 256)
             msg_proj = torch.tanh(F.linear(mean_field, self.w_msg))
             diff = mean_field - cur
@@ -74,30 +79,8 @@ def export_mixer_safetensors(mixer: RlConsensusMixerTorch, out_path: Path) -> No
             f.write(c)
 
 
-def char_f1(pred: str, gold: str) -> float:
-    if not pred and not gold:
-        return 1.0
-    if not pred or not gold:
-        return 0.0
-    p_set = list(pred)
-    g_set = list(gold)
-    common = 0
-    used = [False] * len(g_set)
-    for ch in p_set:
-        for j, gch in enumerate(g_set):
-            if not used[j] and ch == gch:
-                used[j] = True
-                common += 1
-                break
-    if common == 0:
-        return 0.0
-    prec = common / len(p_set)
-    rec = common / len(g_set)
-    return 2 * prec * rec / (prec + rec)
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train/Export RL Consensus Mixer for Babelea-Minidora")
+    parser = argparse.ArgumentParser(description="Train/Export Size-Invariant RL Consensus Mixer")
     parser.add_argument("--model", default="summerAIO/minidora", help="HF model ID or local path")
     parser.add_argument("--out", default="rl_mixer.safetensors", help="Output safetensors path")
     parser.add_argument("--export-init-only", action="store_true", help="Export initialized mixer weights immediately")
@@ -107,7 +90,7 @@ def main() -> None:
     if not args.export_init_only:
         _ = AutoModel.from_pretrained(args.model, trust_remote_code=True)
     export_mixer_safetensors(mixer, Path(args.out))
-    print(f"Exported RlConsensusMixer ({sum(p.numel() for p in mixer.parameters()):,} params) -> {args.out}")
+    print(f"Exported size-invariant RlConsensusMixer ({sum(p.numel() for p in mixer.parameters()):,} params) -> {args.out}")
 
 
 if __name__ == "__main__":

@@ -1,14 +1,5 @@
-//! `babelea-minidora` CLI.
-//!
-//! Subcommands:
-//! - `babelea-minidora ask      --memory <dir> --weights <model.safetensors> --query <text> [--budget 100] [--mode single|3/8|3/8/8] [--today YYYY-MM-DD] [--show-injected]`
-//! - `babelea-minidora inject   --memory <dir> --query <text> [--budget 100] [--today YYYY-MM-DD]`
-//! - `babelea-minidora index    --memory <dir>`
-//! - `babelea-minidora decay    --memory <dir> --today <YYYY-MM-DD>`
-//! - `babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8]`
-//! - `babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <facts> [--budget 100] [--mode 3/8|3/8/8]`
-//! - `babelea-minidora pipe     --weights <model.safetensors> [--budget 100] [--mode 3/8|3/8/8]`
-//! - `babelea-minidora inspect  --weights <model.safetensors>`
+//! `babelea-minidora` CLI — supports arbitrary Swarm sizes `N = 1 .. ∞` (`--agents N`, `--fanout F`,
+//! or `--mode <N | flat:N | auto:N:F | AxBxC | 3/8 | 3/8/8>`).
 
 use babelea_minidora::babelea::{
     answer_babelea_pack_with_budget, json_escape, parse_babelea_jsonl_line,
@@ -19,7 +10,9 @@ use babelea_minidora::neveremem::{
 };
 use babelea_minidora::pnrlm4::Pnrlm4Model;
 use babelea_minidora::safetensors::SafeTensors;
-use babelea_minidora::swarm::{RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmMode};
+use babelea_minidora::swarm::{
+    RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
+};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -28,14 +21,19 @@ use std::time::Instant;
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--budget 100] [--mode single|3/8|3/8/8] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
-  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--budget 100] [--mode 3/8|3/8/8] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--budget 100] [--mode 3/8|3/8/8] [--mixer <rl.safetensors>]
-  babelea-minidora inspect  --weights <model.safetensors>"
+  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
+  babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
+  babelea-minidora inspect  --weights <model.safetensors>
+
+Swarm Topology Options:
+  --agents, -n <N>    Any positive integer agent count (e.g. 1, 5, 17, 64, 100, 512)
+  --fanout <F>        Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
+  --mode, -m <SPEC>   Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8"
     );
 }
 
@@ -57,6 +55,8 @@ fn main() {
     let mut audience: Option<String> = None;
     let mut budget: usize = DEFAULT_NEVEREMEM_BUDGET;
     let mut show_injected = false;
+    let mut explicit_agents: Option<usize> = None;
+    let mut explicit_fanout: Option<usize> = None;
     let mut cfg = SwarmConfig::default();
 
     let mut i = 1usize;
@@ -102,8 +102,28 @@ fn main() {
                 show_injected = true;
                 i += 1;
             }
+            "--agents" | "-n" if i + 1 < args.len() => {
+                let n: usize = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --agents requires an integer >= 1");
+                    std::process::exit(1);
+                });
+                if n == 0 {
+                    eprintln!("error: --agents must be >= 1");
+                    std::process::exit(1);
+                }
+                explicit_agents = Some(n);
+                i += 2;
+            }
+            "--fanout" if i + 1 < args.len() => {
+                let f: usize = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --fanout requires a non-negative integer");
+                    std::process::exit(1);
+                });
+                explicit_fanout = Some(f);
+                i += 2;
+            }
             "--mode" | "-m" if i + 1 < args.len() => {
-                cfg.mode = SwarmMode::parse(&args[i + 1]).unwrap_or_else(|e| {
+                cfg.topology = SwarmTopology::parse(&args[i + 1]).unwrap_or_else(|e| {
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 });
@@ -141,7 +161,14 @@ fn main() {
         }
     }
 
-    // Pure Neveremem commands that do not require neural weights
+    if let Some(n) = explicit_agents {
+        let fanout = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
+        cfg.topology = SwarmTopology::with_agents_and_fanout(n, fanout).unwrap();
+    } else if let Some(f) = explicit_fanout {
+        let current_n = cfg.topology.num_agents();
+        cfg.topology = SwarmTopology::with_agents_and_fanout(current_n, f).unwrap();
+    }
+
     match sub {
         "index" => {
             let dir = memory_dir.unwrap_or_else(|| {
@@ -243,6 +270,9 @@ fn main() {
     });
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
+    let topo_label = cfg.topology.label();
+    let n_agents = cfg.topology.num_agents();
+    let eff_m = (n_agents as f64) * 3.420_160;
 
     match sub {
         "ask" => {
@@ -266,13 +296,14 @@ fn main() {
                 today.as_deref(),
                 audience.as_deref(),
             );
-            let slots = inj.to_non_shared_swarm_slots(8);
+            let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
             if show_injected {
                 eprintln!(
-                    "--- injected ({}/{} tok, {} non-shared slots) ---",
+                    "--- injected ({}/{} tok, {} non-shared slots -> {} agents) ---",
                     inj.used_tokens,
                     budget,
-                    slots.len()
+                    slots.len(),
+                    n_agents
                 );
                 for (si, sl) in slots.iter().enumerate() {
                     eprintln!("  [slot {si}] {}", sl.trim().replace('\n', " / "));
@@ -282,14 +313,10 @@ fn main() {
             let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[mode={} agents={} mem_tok={}/{} slots={} load={:.1}ms gen={:.1}ms]",
-                cfg.mode.as_str(),
-                cfg.mode.num_agents(),
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
                 inj.used_tokens,
                 budget,
-                slots.len(),
-                load_ms,
-                elapsed_ms
+                slots.len()
             );
             println!("{ans}");
         }
@@ -303,11 +330,8 @@ fn main() {
             let ans = engine.generate_with_non_shared_contexts(&[], &formatted, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[mode={} agents={} load={:.1}ms gen={:.1}ms]",
-                cfg.mode.as_str(),
-                cfg.mode.num_agents(),
-                load_ms,
-                elapsed_ms
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                n_agents * 4
             );
             println!("{ans}");
         }
@@ -321,13 +345,7 @@ fn main() {
                 answer_babelea_pack_with_budget(&engine, &query, &pack, "high", budget, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[mode={} agents={} budget_tok={}/{} gated={} gen={:.1}ms]",
-                cfg.mode.as_str(),
-                cfg.mode.num_agents(),
-                used_toks,
-                budget,
-                gated,
-                elapsed_ms
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M budget_tok={used_toks}/{budget} gated={gated} gen={elapsed_ms:.1}ms]"
             );
             println!("{ans}");
         }
@@ -361,9 +379,10 @@ fn main() {
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
-                    "{{\"id\":{},\"mode\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
+                    "{{\"id\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
                     json_escape(&rec.id),
-                    json_escape(cfg.mode.as_str()),
+                    json_escape(&topo_label),
+                    n_agents,
                     gated,
                     json_escape(&ans),
                     used_toks,

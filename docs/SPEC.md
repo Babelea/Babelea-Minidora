@@ -1,35 +1,38 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.2 — Neveremem 100-Token Engine）
+# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.3 — Arbitrary-$N$ Swarm & Neveremem 100-Token Engine）
 
-## 1. 目的と全体構成
+## 1. 目的とスケーリング設計
 
-**Babelea-Minidora** は、**Neveremem 構造記憶仕様（厳密100トークン予算・frontmatter完全剥離・意思 `intention` 状態管理）** を内蔵し、極小アテンションフリーモデル `summerAIO/minidora`（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160**）を重み共有Swarm（`single` / `3/8` / `3/8/8`）として駆動する、**外部依存クレート完全ゼロの純粋Rustエンジン**（MIT License）である。
+**Babelea-Minidora** は、単一の `summerAIO/minidora`（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160** = `13.05 MiB` FP32）をメモリ上で共有したまま、**任意の個体数 $N \in \{1, 2, 3, \dots, \infty\}$（素数・非2冪・数百〜数千個体を含む）** でSwarm駆動できる外部依存ゼロの純粋Rustエンジンである。
 
-| モード | 個体数 | 実効規模 | 物理重み (F32 / F16) | 内部状態メモリ | 1個体あたりの注入量（100トークン予算時） |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `single` | 1 | 3.42M | 13.05 MiB / 6.52 MiB | 4.0 KB | 最大 100 tok |
-| `3/8` | 8 | 27.36M相当 | 13.05 MiB / 6.52 MiB | 32.0 KB | **平均 12.5 tok（約5〜8 RGBピクセル / 非共有スロット）** |
-| `3/8/8` | 64 | 218.88M相当 | 13.05 MiB / 6.52 MiB | 256.0 KB | **8事実クラスタ（各12.5 tok）× 各8探索ロールアウト** |
+| 指定例 | トポロジ | 個体数 $N$ | 実効規模 ($3.42\text{M} \times N$) | 物理重み (F32) | 内部状態メモリ ($4\text{KB} \times N$) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `--agents 1` | 単体 | 1 | 3.42M | 13.05 MiB | 4 KB |
+| `--agents 8` (`3/8`) | 1段合意 | 8 | 27.36M相当 | 13.05 MiB | 32 KB |
+| `--agents 17` | 自動均衡2段ツリー (`[5,6,6] -> 3 -> 1`) | 17 | 58.14M相当 | 13.05 MiB | 68 KB |
+| `--mode 12x5` | 明示2段階層 (`12クラスタ × 5個体`) | 60 | 205.21M相当 | 13.05 MiB | 240 KB |
+| `--agents 100` | 自動均衡3段ツリー (`100 -> 13 -> 2 -> 1`) | 100 | 342.02M相当 | 13.05 MiB | 400 KB |
+| `--agents 512` | 自動均衡3段ツリー (`512 -> 64 -> 8 -> 1`) | 512 | **1.75B相当** | **13.05 MiB** | **2.00 MiB** |
 
-## 2. Neveremem 100トークン仕様エンジンとSwarm非共有コンテキストの結合原理
+## 2. 任意個体数 $N$ を可能にする4つの数学的機構
 
-1. **100トークン予算 × 8分割による状態上書きの完全排除**:
-   3.42Mのアテンションフリーモデル（内部状態 `4層 × 256次元 = 4 KB`）に長文コンテキストを単一ストリームで流すと古い状態が指数減衰で揮発する。Neverememエンジンで注入総量を **100トークン以下** に絞り、さらに8個体の非共有スロットへ1エントリ（1事実または1意思 `intention`）ずつ分配することで、1個体あたりの負荷を **約12.5トークン（UTF-8日本語で約10〜15文字＝3〜5ピクセル）** に極小化し、記憶飽和をゼロにする。
-2. **Frontmatter・ラベル完全剥離と3層注入**:
-   - **Core層（`depth: core`）**: 最大10件を区切りなしの1つの地の文に融合し、全個体の基底前提として配置。
-   - **Relevant層（`surface` > `settled`）**: BM25＋`keywords` 加点＋`related` 1ホップ伝播＋相対日付の絶対ISO付加（`[YYYY-MM-DD]`）により選出。重複排除時は数値不一致（`4` vs `8`）と否定不一致（`好き` vs `好きではない`）を保護する。
-   - **Always層（`pin: true` & active `intention`）**: 継続中の意思（`〜するつもりだ`）を状態としてそのままSwarm個体に持たせ、最終層隠れ状態 $H \in \mathbb{R}^{256}$ の相互通信に合流させる。
-3. **決定的減衰と索引生成（モデルの判断を挟まない保守）**:
-   - `episode`: 30日未更新で `salience - 1`（`0` で `archive/` 退避）。
-   - `fact`: 90日未更新で `salience - 1`（下限 `1`、削除しない）。
-   - `fact` / `episode`: 30日未更新で `surface -> settled` に自動沈降。
-   - `intention`: `done` / `dropped` および `ttl_days` 超過エントリは即 `archive/` へ移動。`locked: true` は不変。
+### 2.1 線形時間 $O(N \cdot E)$ の厳密コサイン中心性合意（二乗ボトルネックの消滅）
+$M$ 個体の単位正規化最終隠れ状態 $u_i = H_i / \|H_i\|_2 \in \mathbb{R}^{256}$ に対する全ペア平均コサイン中心性は、内積の双線形性により以下の恒等式で **厳密に $O(M \cdot E)$ 時間** で計算できる。
 
-## 3. CLI & パイプライン仕様
+$$\text{cent}_i = \frac{1}{M} \sum_{j=0}^{M-1} \langle u_i, u_j \rangle = \left\langle u_i, \, \frac{1}{M} \sum_{j=0}^{M-1} u_j \right\rangle$$
 
-- **Neveremem リポジトリ直接応答**:
-  `babelea-minidora ask --memory ./mem --weights model.safetensors --query "..." --budget 100 --mode 3/8`
-- **索引更新・決定的減衰**:
-  `babelea-minidora index --memory ./mem`
-  `babelea-minidora decay --memory ./mem --today 2026-12-14`
-- **Babelea `.bpack` JSONL パイプ直結（100トークン再圧縮＋`U4` 棄権ゲート）**:
-  `babelea pipe world.bpack --budget 100 --top-k 8 --gate | babelea-minidora pipe --weights model.safetensors --budget 100 --mode 3/8`
+これにより $N = 100$ や $N = 1000$ のフラット合意（`--mode flat:1000`）であっても $O(N^2)$ の距離行列を一切作らず、完全にアテンションフリーかつ線形時間で外れ値（単一個体の文字化けや幻覚）を抑制できる。
+
+### 2.2 端数・素数でも孤立個体を作らない均衡木縮約（Balanced Ragged Tree Reduction）
+任意の整数 $N$ と最大ファンアウト $F$（既定 $F = 8$）に対し、グループ数 $G = \lceil N / F \rceil$ を定め、第 $g \in \{0, \dots, G-1\}$ クラスタの範囲を
+
+$$\text{start}_g = \left\lfloor \frac{g \cdot N}{G} \right\rfloor, \quad \text{end}_g = \left\lfloor \frac{(g + 1) \cdot N}{G} \right\rfloor$$
+
+で分割する。例えば素数 $N = 17, F = 8$ の場合、`chunks(8)` のような `[8, 8, 1]`（1個体だけ孤立して統計重みが歪む分割）にならず、自動的に **`[5, 6, 6]` → 上位3代表 → 全体合意1ベクトル** へと均等に縮約される。
+
+### 2.3 個体数不変の `RlConsensusMixer`（1つの0.13M重みで全 $N$ に対応）
+学習可能なRL合意ポリシー `RlConsensusMixer` の重みは `w_score` ($256$)、`w_gate` ($256 \times 256$)、`w_msg` ($256 \times 256$) のみで構成され、各個体のスコアと平均場との差分ゲートを個体単位に評価してサイズ $M$ のSoftmaxで正規化する。重みテンソル形状に個体数次元 $M$ が一切含まれないため、例えば $N=8$ で学習した `rl_mixer.safetensors` をそのまま再学習なしで $N=17$、$N=64$、$N=512$ の全階層に適用できる。
+
+### 2.4 コホート単位のアンカー＋多段階ノイズ探索（Neveremem 100トークン分配）
+Neverememエンジンが100トークン予算内で選出した $S$ 個の非共有スロットに対し、$N$ 個体を連続した均衡コホート $\text{slot}(i) = \lfloor i \cdot S / N \rfloor$ に割り当てる。
+- $N \le S$ の場合: 全記憶アイテムを $N$ スロットへラウンドロビン統合して取りこぼしを防ぐ。
+- $N > S$ の場合: 同じ記憶スロットを担当するコホート内の先頭個体（`rank == 0`）を **`noise = 0.0` の決定論的アンカー** とし、残りの兄弟個体の探索ノイズを `[0.6η, 1.4η]` に分散させることで、少数個体での安定性と多数個体での探索多様性を両立する。
