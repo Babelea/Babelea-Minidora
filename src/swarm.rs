@@ -444,6 +444,21 @@ impl<'a> SwarmEngine<'a> {
         x_agents: &[[f32; E]],
         rounds: usize,
     ) -> [f32; E] {
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        self.consensus_into(topology, x_agents, rounds, &mut buf_a, &mut buf_b)
+    }
+
+    /// Reduces `x_agents` into a single consensus vector, reusing `buf_a` and `buf_b` as
+    /// ping-pong scratch buffers to avoid per-step heap allocations.
+    fn consensus_into(
+        &self,
+        topology: &SwarmTopology,
+        x_agents: &[[f32; E]],
+        rounds: usize,
+        buf_a: &mut Vec<[f32; E]>,
+        buf_b: &mut Vec<[f32; E]>,
+    ) -> [f32; E] {
         if x_agents.is_empty() {
             return [0.0; E];
         }
@@ -456,42 +471,44 @@ impl<'a> SwarmEngine<'a> {
                 if *fanout == 0 || x_agents.len() <= *fanout {
                     return self.fuse_slice(x_agents, rounds);
                 }
-                let mut current: Vec<[f32; E]> = x_agents.to_vec();
-                while current.len() > 1 {
-                    let ranges = balanced_cluster_ranges(current.len(), *fanout);
+                buf_a.clear();
+                buf_a.extend_from_slice(x_agents);
+                while buf_a.len() > 1 {
+                    let ranges = balanced_cluster_ranges(buf_a.len(), *fanout);
                     if ranges.len() == 1 {
-                        return self.fuse_slice(&current, rounds);
+                        return self.fuse_slice(buf_a, rounds);
                     }
-                    let mut next_level = Vec::with_capacity(ranges.len());
+                    buf_b.clear();
                     for (start, end) in ranges {
-                        next_level.push(self.fuse_slice(&current[start..end], rounds));
+                        buf_b.push(self.fuse_slice(&buf_a[start..end], rounds));
                     }
-                    current = next_level;
+                    std::mem::swap(buf_a, buf_b);
                 }
-                current[0]
+                buf_a[0]
             }
             SwarmTopology::ExplicitTiers(factors) => {
                 // Bottom-up reduction from last factor to first factor:
                 // e.g. factors = [12, 5] (60 agents): first fuse 12 groups of 5 -> 12 reps, then fuse 12 -> 1.
-                let mut current: Vec<[f32; E]> = x_agents.to_vec();
+                buf_a.clear();
+                buf_a.extend_from_slice(x_agents);
                 for &group_size in factors.iter().rev() {
-                    if current.len() <= 1 {
+                    if buf_a.len() <= 1 {
                         break;
                     }
                     let gs = group_size.max(1);
                     if gs == 1 {
                         continue;
                     }
-                    let mut next_level = Vec::with_capacity((current.len() + gs - 1) / gs);
-                    for chunk in current.chunks(gs) {
-                        next_level.push(self.fuse_slice(chunk, rounds));
+                    buf_b.clear();
+                    for chunk in buf_a.chunks(gs) {
+                        buf_b.push(self.fuse_slice(chunk, rounds));
                     }
-                    current = next_level;
+                    std::mem::swap(buf_a, buf_b);
                 }
-                if current.len() > 1 {
-                    self.fuse_slice(&current, rounds)
+                if buf_a.len() > 1 {
+                    self.fuse_slice(buf_a, rounds)
                 } else {
-                    current[0]
+                    buf_a[0]
                 }
             }
         }
@@ -518,6 +535,12 @@ impl<'a> SwarmEngine<'a> {
             .min(b)
             .min(32);
 
+        let mut rng = XorShift64::new(cfg.seed);
+        let mut gen_bytes = Vec::with_capacity(cfg.max_pixels * 3);
+        let n_slots = private_contexts.len();
+        let mut cons_buf_a = Vec::new();
+        let mut cons_buf_b = Vec::new();
+
         if b == 1 || hw_threads <= 1 {
             for ag in 0..b {
                 init_single_agent(
@@ -532,58 +555,29 @@ impl<'a> SwarmEngine<'a> {
                     &mut x_last[ag],
                 );
             }
-        } else {
-            let chunk_size = (b + hw_threads - 1) / hw_threads;
-            std::thread::scope(|s| {
-                for (chunk_idx, (st_chunk, xl_chunk)) in states
-                    .chunks_mut(chunk_size)
-                    .zip(x_last.chunks_mut(chunk_size))
-                    .enumerate()
-                {
-                    let base_ag = chunk_idx * chunk_size;
-                    let model = self.model;
-                    let p_px = &prompt_pixels;
-                    s.spawn(move || {
-                        for (local_i, (st, xl)) in
-                            st_chunk.iter_mut().zip(xl_chunk.iter_mut()).enumerate()
-                        {
-                            init_single_agent(
-                                model,
-                                base_ag + local_i,
-                                b,
-                                st,
-                                private_contexts,
-                                p_px,
-                                cfg.noise,
-                                cfg.seed,
-                                xl,
-                            );
-                        }
-                    });
+
+            let mut x_cons = self.consensus_into(
+                &cfg.topology,
+                &x_last,
+                cfg.comm_rounds,
+                &mut cons_buf_a,
+                &mut cons_buf_b,
+            );
+            let mut h_normed = self.model.apply_final_norm(&x_cons);
+
+            for step in 0..cfg.max_pixels {
+                let forced = if step == 0 { remainder } else { &[] };
+                let rgb = self
+                    .model
+                    .decode_rgb(&h_normed, &mut rng, cfg.temp, cfg.topk, forced);
+                gen_bytes.extend_from_slice(&rgb);
+
+                if let Some(stop_pos) = find_stop_sequence(&gen_bytes[remainder.len()..]) {
+                    gen_bytes.truncate(remainder.len() + stop_pos);
+                    break;
                 }
-            });
-        }
 
-        let mut x_cons = self.consensus(&cfg.topology, &x_last, cfg.comm_rounds);
-        let mut h_normed = self.model.apply_final_norm(&x_cons);
-        let mut rng = XorShift64::new(cfg.seed);
-        let mut gen_bytes = Vec::with_capacity(cfg.max_pixels * 3);
-        let n_slots = private_contexts.len();
-
-        for step in 0..cfg.max_pixels {
-            let forced = if step == 0 { remainder } else { &[] };
-            let rgb = self
-                .model
-                .decode_rgb(&h_normed, &mut rng, cfg.temp, cfg.topk, forced);
-            gen_bytes.extend_from_slice(&rgb);
-
-            if let Some(stop_pos) = find_stop_sequence(&gen_bytes[remainder.len()..]) {
-                gen_bytes.truncate(remainder.len() + stop_pos);
-                break;
-            }
-
-            let step_seed = cfg.seed.wrapping_add(((step + 1) as u64) * 104_729);
-            if b == 1 || hw_threads <= 1 {
+                let step_seed = cfg.seed.wrapping_add(((step + 1) as u64) * 104_729);
                 for ag in 0..b {
                     let ag_noise = agent_noise_schedule(ag, b, n_slots, cfg.noise);
                     x_last[ag] = self.model.step_pixel_unscaled(
@@ -594,32 +588,144 @@ impl<'a> SwarmEngine<'a> {
                         ag,
                     );
                 }
-            } else {
-                let chunk_size = (b + hw_threads - 1) / hw_threads;
-                std::thread::scope(|s| {
-                    for (chunk_idx, (st_chunk, xl_chunk)) in states
-                        .chunks_mut(chunk_size)
-                        .zip(x_last.chunks_mut(chunk_size))
-                        .enumerate()
-                    {
-                        let base_ag = chunk_idx * chunk_size;
-                        let model = self.model;
-                        let base_noise = cfg.noise;
-                        s.spawn(move || {
-                            for (local_i, (st, xl)) in
-                                st_chunk.iter_mut().zip(xl_chunk.iter_mut()).enumerate()
-                            {
+
+                x_cons = self.consensus_into(
+                    &cfg.topology,
+                    &x_last,
+                    cfg.comm_rounds,
+                    &mut cons_buf_a,
+                    &mut cons_buf_b,
+                );
+                h_normed = self.model.apply_final_norm(&x_cons);
+            }
+        } else {
+            use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+            use std::sync::Barrier;
+
+            struct SendMutPtr<T>(*mut T);
+            // SAFETY: Workers only write to disjoint index offsets `base_ag..base_ag+len`
+            // between `start_barrier` and `end_barrier`; the main thread only reads
+            // `x_last` between `end_barrier` and `start_barrier`.
+            unsafe impl<T> Sync for SendMutPtr<T> {}
+            unsafe impl<T> Send for SendMutPtr<T> {}
+
+            let chunk_size = (b + hw_threads - 1) / hw_threads;
+            let num_workers = (b + chunk_size - 1) / chunk_size;
+            let x_last_ptr = SendMutPtr(x_last.as_mut_ptr());
+            let start_barrier = Barrier::new(num_workers + 1);
+            let end_barrier = Barrier::new(num_workers + 1);
+            let done = AtomicBool::new(false);
+            let packed_rgb = AtomicU32::new(0);
+            let step_seed_atomic = AtomicU64::new(0);
+
+            std::thread::scope(|s| {
+                for (chunk_idx, st_chunk) in states.chunks_mut(chunk_size).enumerate() {
+                    let base_ag = chunk_idx * chunk_size;
+                    let model = self.model;
+                    let p_px = &prompt_pixels;
+                    let base_noise = cfg.noise;
+                    let seed = cfg.seed;
+                    let xl_ptr = &x_last_ptr;
+                    let start_b = &start_barrier;
+                    let end_b = &end_barrier;
+                    let done_flag = &done;
+                    let rgb_atom = &packed_rgb;
+                    let seed_atom = &step_seed_atomic;
+
+                    s.spawn(move || {
+                        // Phase 1: Initialize each agent in this chunk.
+                        for (local_i, st) in st_chunk.iter_mut().enumerate() {
+                            let ag = base_ag + local_i;
+                            // SAFETY: `ag < b` is unique to this worker; main thread is blocked at `end_b`.
+                            let xl_slot = unsafe { &mut *xl_ptr.0.add(ag) };
+                            init_single_agent(
+                                model,
+                                ag,
+                                b,
+                                st,
+                                private_contexts,
+                                p_px,
+                                base_noise,
+                                seed,
+                                xl_slot,
+                            );
+                        }
+                        end_b.wait();
+
+                        // Phase 2: Reusable worker loop for all pixel steps.
+                        loop {
+                            start_b.wait();
+                            if done_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let p = rgb_atom.load(Ordering::Acquire);
+                            let rgb = [p as u8, (p >> 8) as u8, (p >> 16) as u8];
+                            let step_seed = seed_atom.load(Ordering::Acquire);
+
+                            for (local_i, st) in st_chunk.iter_mut().enumerate() {
                                 let ag = base_ag + local_i;
                                 let ag_noise = agent_noise_schedule(ag, b, n_slots, base_noise);
-                                *xl = model.step_pixel_unscaled(rgb, st, ag_noise, step_seed, ag);
+                                let out =
+                                    model.step_pixel_unscaled(rgb, st, ag_noise, step_seed, ag);
+                                // SAFETY: `ag < b` is unique to this worker; main thread is blocked at `end_b`.
+                                unsafe {
+                                    *xl_ptr.0.add(ag) = out;
+                                }
                             }
-                        });
-                    }
-                });
-            }
+                            end_b.wait();
+                        }
+                    });
+                }
 
-            x_cons = self.consensus(&cfg.topology, &x_last, cfg.comm_rounds);
-            h_normed = self.model.apply_final_norm(&x_cons);
+                // Wait for Phase 1 initialization to complete.
+                end_barrier.wait();
+
+                // SAFETY: All workers are blocked at `start_barrier`.
+                let xl_slice = unsafe { std::slice::from_raw_parts(x_last_ptr.0, b) };
+                let mut x_cons = self.consensus_into(
+                    &cfg.topology,
+                    xl_slice,
+                    cfg.comm_rounds,
+                    &mut cons_buf_a,
+                    &mut cons_buf_b,
+                );
+                let mut h_normed = self.model.apply_final_norm(&x_cons);
+
+                for step in 0..cfg.max_pixels {
+                    let forced = if step == 0 { remainder } else { &[] };
+                    let rgb = self
+                        .model
+                        .decode_rgb(&h_normed, &mut rng, cfg.temp, cfg.topk, forced);
+                    gen_bytes.extend_from_slice(&rgb);
+
+                    if let Some(stop_pos) = find_stop_sequence(&gen_bytes[remainder.len()..]) {
+                        gen_bytes.truncate(remainder.len() + stop_pos);
+                        break;
+                    }
+
+                    let step_seed = cfg.seed.wrapping_add(((step + 1) as u64) * 104_729);
+                    let p = (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16);
+                    packed_rgb.store(p, Ordering::Release);
+                    step_seed_atomic.store(step_seed, Ordering::Release);
+
+                    start_barrier.wait();
+                    end_barrier.wait();
+
+                    // SAFETY: All workers are blocked at `start_barrier`.
+                    let xl_slice = unsafe { std::slice::from_raw_parts(x_last_ptr.0, b) };
+                    x_cons = self.consensus_into(
+                        &cfg.topology,
+                        xl_slice,
+                        cfg.comm_rounds,
+                        &mut cons_buf_a,
+                        &mut cons_buf_b,
+                    );
+                    h_normed = self.model.apply_final_norm(&x_cons);
+                }
+
+                done.store(true, Ordering::Release);
+                start_barrier.wait();
+            });
         }
 
         String::from_utf8_lossy(&gen_bytes[remainder.len()..])
