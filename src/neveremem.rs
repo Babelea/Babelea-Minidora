@@ -766,7 +766,11 @@ struct DedupSignature {
 
 impl DedupSignature {
     fn from_text(s: &str) -> Self {
-        let stems = tokenize_search(s).into_iter().collect();
+        let mut stems: BTreeSet<String> = tokenize_search(s).into_iter().collect();
+        if stems.is_empty() {
+            // Keep text with no search terms, deduplicating only exact normalized matches.
+            stems.insert(s.trim().to_ascii_lowercase());
+        }
         let mut digits = BTreeSet::new();
         let mut cur_num = String::new();
         for ch in s.chars() {
@@ -806,9 +810,6 @@ impl DedupSignature {
 }
 
 fn is_near_duplicate(cand: &DedupSignature, pool: &[DedupSignature]) -> bool {
-    if cand.stems.is_empty() {
-        return true;
-    }
     for prev in pool {
         // Digit conflict guard (`4 dollars` vs `8 dollars` must NEVER collapse)
         if !cand.digits.is_empty() && !prev.digits.is_empty() && cand.digits != prev.digits {

@@ -157,6 +157,12 @@ depth: surface
     }
 
     #[test]
+    fn test_babelea_pack_preserves_text_without_search_terms() {
+        let slots = split_pack_into_non_shared_slots("おはよう\nこんにちは\nおはよう", 8);
+        assert_eq!(slots, vec!["おはよう\n", "こんにちは\n"]);
+    }
+
+    #[test]
     fn test_u4_insufficient_gate_and_jsonl() {
         assert!(is_gated_insufficient(INSUFFICIENT_MARKER, "high"));
         let line = r#"{"id":"q-1","query":"Q","pack":"P","tokens":5,"hits":1,"confidence":"high"}"#;
