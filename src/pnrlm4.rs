@@ -320,7 +320,7 @@ pub fn pack_utf8_to_pixels(raw: &[u8]) -> (Vec<[u8; 3]>, &[u8]) {
 }
 
 #[inline]
-pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
+fn rms_norm_256_scalar(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
     let mut sum_sq = 0.0f32;
     for &v in x.iter() {
         sum_sq += v * v;
@@ -331,11 +331,159 @@ pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[inline]
-fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let hi64 = _mm_movehl_ps(sum128, sum128);
+    let sum64 = _mm_add_ps(sum128, hi64);
+    let hi32 = _mm_shuffle_ps::<0x55>(sum64, sum64);
+    _mm_cvtss_f32(_mm_add_ss(sum64, hi32))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn rms_norm_256_avx2(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
+    use std::arch::x86_64::*;
+    let x_ptr = x.as_ptr();
+    let w_ptr = weight.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    let mut sum_vec = _mm256_setzero_ps();
+    let simd_end = (E / 8) * 8;
+    let mut d = 0;
+    while d < simd_end {
+        let vx = _mm256_loadu_ps(x_ptr.add(d));
+        sum_vec = _mm256_fmadd_ps(vx, vx, sum_vec);
+        d += 8;
+    }
+    let mut sum_sq = hsum256_ps(sum_vec);
+    while d < E {
+        let v = *x_ptr.add(d);
+        sum_sq += v * v;
+        d += 1;
+    }
+
+    let inv_rms = 1.0 / ((sum_sq / (E as f32)) + RMS_EPS).sqrt();
+    let inv_rms_vec = _mm256_set1_ps(inv_rms);
+
+    d = 0;
+    while d < simd_end {
+        let vx = _mm256_loadu_ps(x_ptr.add(d));
+        let vw = _mm256_loadu_ps(w_ptr.add(d));
+        let scaled = _mm256_mul_ps(_mm256_mul_ps(vx, inv_rms_vec), vw);
+        _mm256_storeu_ps(out_ptr.add(d), scaled);
+        d += 8;
+    }
+    while d < E {
+        *out_ptr.add(d) = *x_ptr.add(d) * inv_rms * *w_ptr.add(d);
+        d += 1;
+    }
+}
+
+#[inline]
+pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { rms_norm_256_avx2(x, weight, out) };
+        return;
+    }
+    rms_norm_256_scalar(x, weight, out);
+}
+
+#[inline]
+fn matvec_scalar(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), rows * cols);
     out[..rows].fill(0.0);
     matvec_add(w, cols, x, &mut out[..rows]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn matvec_avx2(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let w_ptr = w.as_ptr();
+    let x_ptr = x.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let simd_end = (cols / 8) * 8;
+
+    let mut r = 0;
+    while r + 4 <= rows {
+        let r0 = w_ptr.add(r * cols);
+        let r1 = w_ptr.add((r + 1) * cols);
+        let r2 = w_ptr.add((r + 2) * cols);
+        let r3 = w_ptr.add((r + 3) * cols);
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+
+        let mut c = 0;
+        while c < simd_end {
+            let vx = _mm256_loadu_ps(x_ptr.add(c));
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(c)), vx, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(c)), vx, acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(c)), vx, acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(c)), vx, acc3);
+            c += 8;
+        }
+
+        let mut s0 = hsum256_ps(acc0);
+        let mut s1 = hsum256_ps(acc1);
+        let mut s2 = hsum256_ps(acc2);
+        let mut s3 = hsum256_ps(acc3);
+
+        while c < cols {
+            let xv = *x_ptr.add(c);
+            s0 += *r0.add(c) * xv;
+            s1 += *r1.add(c) * xv;
+            s2 += *r2.add(c) * xv;
+            s3 += *r3.add(c) * xv;
+            c += 1;
+        }
+
+        *out_ptr.add(r) = s0;
+        *out_ptr.add(r + 1) = s1;
+        *out_ptr.add(r + 2) = s2;
+        *out_ptr.add(r + 3) = s3;
+        r += 4;
+    }
+
+    while r < rows {
+        let row_ptr = w_ptr.add(r * cols);
+        let mut acc = _mm256_setzero_ps();
+        let mut c = 0;
+        while c < simd_end {
+            let vx = _mm256_loadu_ps(x_ptr.add(c));
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(row_ptr.add(c)), vx, acc);
+            c += 8;
+        }
+        let mut sum = hsum256_ps(acc);
+        while c < cols {
+            sum += *row_ptr.add(c) * *x_ptr.add(c);
+            c += 1;
+        }
+        *out_ptr.add(r) = sum;
+        r += 1;
+    }
+}
+
+#[inline]
+fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(w.len(), rows * cols);
+    debug_assert!(x.len() >= cols);
+    debug_assert!(out.len() >= rows);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { matvec_avx2(w, rows, cols, x, out) };
+        return;
+    }
+    matvec_scalar(w, rows, cols, x, out);
 }
 
 #[inline]
@@ -491,7 +639,7 @@ mod tests {
                 if biased {
                     matvec_bias(&w, rows, cols, &x, &bias, &mut actual);
                 } else {
-                    matvec(&w, rows, cols, &x, &mut actual);
+                    matvec_scalar(&w, rows, cols, &x, &mut actual);
                 }
                 for r in 0..rows {
                     let mut expected = if biased { bias[r] } else { 0.0 };
@@ -509,7 +657,7 @@ mod tests {
 
         let w = [16_777_216.0, 1.0, -16_777_216.0, 1.0].repeat(5);
         let mut actual = [0.0; 5];
-        matvec(&w, 5, 4, &[1.0; 4], &mut actual);
+        matvec_scalar(&w, 5, 4, &[1.0; 4], &mut actual);
         assert_eq!(actual.map(f32::to_bits), [1.0f32.to_bits(); 5]);
         matvec_bias(&w, 5, 4, &[1.0; 4], &[1.0; 5], &mut actual);
         assert_eq!(actual.map(f32::to_bits), [1.0f32.to_bits(); 5]);
@@ -589,6 +737,63 @@ mod tests {
                 engine.generate_with_non_shared_contexts(&[], prompt, &cfg),
                 ""
             );
+        }
+    }
+
+    fn deterministic_vec(len: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let f = ((s >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            v.push(f);
+        }
+        v
+    }
+
+    #[test]
+    fn test_rms_norm_256_matches_scalar() {
+        let xv = deterministic_vec(E, 42);
+        let wv = deterministic_vec(E, 1337);
+        let x: [f32; E] = xv.try_into().unwrap();
+        let w: [f32; E] = wv.try_into().unwrap();
+
+        let mut out_scalar = [0.0f32; E];
+        let mut out_dispatch = [0.0f32; E];
+        rms_norm_256_scalar(&x, &w, &mut out_scalar);
+        rms_norm_256(&x, &w, &mut out_dispatch);
+
+        for i in 0..E {
+            assert!(
+                (out_scalar[i] - out_dispatch[i]).abs() <= 1e-5,
+                "rms_norm_256 mismatch at {i}: scalar={} dispatch={}",
+                out_scalar[i],
+                out_dispatch[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_matvec_matches_scalar_aligned_and_unaligned() {
+        let cases = [(1, 256), (1, 137), (512, 256), (512, 688), (7, 137)];
+        for &(rows, cols) in &cases {
+            let w = deterministic_vec(rows * cols, 7 + rows as u32 + cols as u32);
+            let x = deterministic_vec(cols, 99 + cols as u32);
+            let mut out_scalar = vec![0.0f32; rows];
+            let mut out_dispatch = vec![0.0f32; rows];
+
+            matvec_scalar(&w, rows, cols, &x, &mut out_scalar);
+            matvec(&w, rows, cols, &x, &mut out_dispatch);
+
+            for r in 0..rows {
+                let tol = 1e-5 * out_scalar[r].abs().max(1.0);
+                assert!(
+                    (out_scalar[r] - out_dispatch[r]).abs() <= tol,
+                    "matvec mismatch for ({rows}, {cols}) at row {r}: scalar={} dispatch={}",
+                    out_scalar[r],
+                    out_dispatch[r]
+                );
+            }
         }
     }
 }
