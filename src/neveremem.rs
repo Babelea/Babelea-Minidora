@@ -103,6 +103,7 @@ pub struct InjectionPack {
     pub core_fused: String,
     /// Ordered unlabeled atomic sentences/bodies selected within the strict token budget.
     pub items: Vec<String>,
+    pub typed_items: Vec<(String, EntryType)>,
     /// Total estimated `o200k_base`-aligned tokens across `core_fused` + `items` (never exceeds `budget`).
     pub used_tokens: usize,
     /// Entry IDs that contributed to this injection.
@@ -147,6 +148,30 @@ impl InjectionPack {
             slots[bucket].push('\n');
         }
         slots
+    }
+
+    pub fn to_grounded_evidence_slots(&self, max_slots: usize) -> (String, Vec<(String, bool)>) {
+        let target = max_slots.max(1);
+        if self.typed_items.is_empty() {
+            return (self.core_fused.clone(), Vec::new());
+        }
+        let n_slots = target.min(self.typed_items.len());
+        let mut texts = vec![String::new(); n_slots];
+        let mut elig = vec![false; n_slots];
+        for (idx, (item, et)) in self.typed_items.iter().enumerate() {
+            let b = idx % n_slots;
+            if !texts[b].is_empty() {
+                texts[b].push(' ');
+            }
+            texts[b].push_str(item);
+            if *et != EntryType::Intention {
+                elig[b] = true;
+            }
+        }
+        (
+            self.core_fused.clone(),
+            texts.into_iter().zip(elig).collect(),
+        )
     }
 }
 
@@ -495,6 +520,7 @@ pub fn inject_within_budget(
 
     let q_terms = tokenize_search(query);
     let mut items = Vec::new();
+    let mut typed_items = Vec::new();
 
     for cand in ordered_candidates {
         if used_tokens >= budget {
@@ -520,6 +546,7 @@ pub fn inject_within_budget(
             }
             used_tokens += cost;
             dedup_pool.push(sig);
+            typed_items.push((sent.clone(), cand.etype));
             items.push(sent);
             if !selected_ids.contains(&cand.id) {
                 selected_ids.push(cand.id.clone());
@@ -530,6 +557,7 @@ pub fn inject_within_budget(
     InjectionPack {
         core_fused,
         items,
+        typed_items,
         used_tokens,
         selected_ids,
     }
@@ -547,7 +575,8 @@ pub fn compress_raw_pack_to_budget(
     let q_terms = tokenize_search(query);
 
     let mut candidates: Vec<(f64, usize, String)> = Vec::new();
-    for (ord, chunk) in raw_pack
+    let normalized_pack = raw_pack.replace("<|endoftext|>", "\n");
+    for (ord, chunk) in normalized_pack
         .split('\n')
         .flat_map(|l| l.split(" | "))
         .enumerate()
@@ -573,6 +602,7 @@ pub fn compress_raw_pack_to_budget(
 
     let mut used_tokens = 0usize;
     let mut items = Vec::new();
+    let mut typed_items = Vec::new();
     let mut dedup_pool = Vec::new();
 
     for (_, _, sent) in candidates {
@@ -586,12 +616,14 @@ pub fn compress_raw_pack_to_budget(
         }
         used_tokens += cost;
         dedup_pool.push(sig);
+        typed_items.push((sent.clone(), EntryType::Fact));
         items.push(sent);
     }
 
     InjectionPack {
         core_fused: String::new(),
         items,
+        typed_items,
         used_tokens,
         selected_ids: Vec::new(),
     }

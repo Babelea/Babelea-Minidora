@@ -1,9 +1,10 @@
-//! `babelea-minidora` CLI — supports arbitrary Swarm sizes `N = 1 .. ∞` (`--agents N`, `--fanout F`,
-//! or `--mode <N | flat:N | auto:N:F | AxBxC | 3/8 | 3/8/8>`).
+//! `babelea-minidora` CLI — supports arbitrary Swarm sizes `N = 1 .. ∞`, Neveremem 100-token
+//! memory repositories, Attention-Free Byte-RGB Engram grounding, and live `babelea pipe` E2E streams.
 
 use babelea_minidora::babelea::{
-    answer_babelea_pack_with_budget, json_escape, parse_babelea_jsonl_line,
+    answer_babelea_pack_with_boost, json_escape, load_queries_sidecar, parse_babelea_jsonl_line,
 };
+use babelea_minidora::engram::{build_aligned_assistant_prompt, DEFAULT_COPY_BOOST};
 use babelea_minidora::neveremem::{
     apply_deterministic_decay, build_repository_index, inject_within_budget, load_memory_repo,
     DEFAULT_NEVEREMEM_BUDGET,
@@ -13,6 +14,7 @@ use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
 };
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -21,19 +23,14 @@ use std::time::Instant;
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--copy-boost F] [--mixer <rl.safetensors>] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
   babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
-  babelea-minidora inspect  --weights <model.safetensors>
-
-Swarm Topology Options:
-  --agents, -n <N>    Any positive integer agent count (e.g. 1, 5, 17, 64, 100, 512)
-  --fanout <F>        Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
-  --mode, -m <SPEC>   Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8"
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--copy-boost F] [--mixer <rl.safetensors>]
+  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--copy-boost F] [--mixer <rl.safetensors>]
+  babelea-minidora inspect  --weights <model.safetensors>"
     );
 }
 
@@ -48,6 +45,7 @@ fn main() {
     let mut weights_path: Option<PathBuf> = None;
     let mut mixer_path: Option<PathBuf> = None;
     let mut memory_dir: Option<PathBuf> = None;
+    let mut queries_file: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut query = String::new();
     let mut pack = String::new();
@@ -57,6 +55,7 @@ fn main() {
     let mut show_injected = false;
     let mut explicit_agents: Option<usize> = None;
     let mut explicit_fanout: Option<usize> = None;
+    let mut copy_boost: f32 = DEFAULT_COPY_BOOST;
     let mut cfg = SwarmConfig::default();
 
     let mut i = 1usize;
@@ -74,6 +73,10 @@ fn main() {
                 memory_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--queries" if i + 1 < args.len() => {
+                queries_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--prompt" | "-p" if i + 1 < args.len() => {
                 prompt = args[i + 1].clone();
                 i += 2;
@@ -88,6 +91,10 @@ fn main() {
             }
             "--budget" | "-b" if i + 1 < args.len() => {
                 budget = args[i + 1].parse().unwrap_or(DEFAULT_NEVEREMEM_BUDGET);
+                i += 2;
+            }
+            "--copy-boost" if i + 1 < args.len() => {
+                copy_boost = args[i + 1].parse().unwrap_or(copy_boost);
                 i += 2;
             }
             "--today" if i + 1 < args.len() => {
@@ -130,19 +137,19 @@ fn main() {
                 i += 2;
             }
             "--max-pixels" if i + 1 < args.len() => {
-                cfg.max_pixels = args[i + 1].parse().unwrap_or(64);
+                cfg.max_pixels = args[i + 1].parse().unwrap_or(56);
                 i += 2;
             }
             "--temp" if i + 1 < args.len() => {
-                cfg.temp = args[i + 1].parse().unwrap_or(0.30);
+                cfg.temp = args[i + 1].parse().unwrap_or(0.08);
                 i += 2;
             }
             "--topk" if i + 1 < args.len() => {
-                cfg.topk = args[i + 1].parse().unwrap_or(20);
+                cfg.topk = args[i + 1].parse().unwrap_or(6);
                 i += 2;
             }
             "--noise" if i + 1 < args.len() => {
-                cfg.noise = args[i + 1].parse().unwrap_or(0.035);
+                cfg.noise = args[i + 1].parse().unwrap_or(0.030);
                 i += 2;
             }
             "--rounds" if i + 1 < args.len() => {
@@ -257,7 +264,6 @@ fn main() {
         eprintln!("invalid PNRLM4 weights: {e}");
         std::process::exit(1);
     });
-    drop(st);
 
     let rl_mixer = mixer_path.as_deref().map(|p: &Path| {
         let mst = SafeTensors::load(p).unwrap_or_else(|e| {
@@ -297,27 +303,32 @@ fn main() {
                 today.as_deref(),
                 audience.as_deref(),
             );
-            let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
+            let (core_premise, evidence_slots) =
+                inj.to_grounded_evidence_slots(cfg.topology.max_non_shared_slots());
             if show_injected {
                 eprintln!(
-                    "--- injected ({}/{} tok, {} non-shared slots -> {} agents) ---",
+                    "--- injected ({}/{} tok, {} evidence slots -> {} agents) ---",
                     inj.used_tokens,
                     budget,
-                    slots.len(),
+                    evidence_slots.len(),
                     n_agents
                 );
-                for (si, sl) in slots.iter().enumerate() {
-                    eprintln!("  [slot {si}] {}", sl.trim().replace('\n', " / "));
+                if !core_premise.is_empty() {
+                    eprintln!("  [core] {core_premise}");
+                }
+                for (si, (sl, elig)) in evidence_slots.iter().enumerate() {
+                    let kind = if *elig { "fact/ep" } else { "intent" };
+                    eprintln!("  [slot {si} ({kind})] {sl}");
                 }
             }
-            let shared_prompt = format!("{query}  \n### アシスタント:\n");
-            let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
+            let ans =
+                engine.generate_grounded(&core_premise, &evidence_slots, &query, &cfg, copy_boost);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
                 inj.used_tokens,
                 budget,
-                slots.len()
+                evidence_slots.len()
             );
             println!("{ans}");
         }
@@ -326,9 +337,9 @@ fn main() {
                 eprintln!("error: --prompt <text> is required for generate");
                 std::process::exit(1);
             }
-            let formatted = format!("{prompt}  \n### アシスタント:\n");
+            let aligned = build_aligned_assistant_prompt(&prompt);
             let t0 = Instant::now();
-            let ans = engine.generate_with_non_shared_contexts(&[], &formatted, &cfg);
+            let ans = engine.generate_with_non_shared_contexts(&[], &aligned, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
@@ -342,8 +353,9 @@ fn main() {
                 std::process::exit(1);
             }
             let t0 = Instant::now();
-            let (ans, gated, used_toks) =
-                answer_babelea_pack_with_budget(&engine, &query, &pack, "high", budget, &cfg);
+            let (ans, gated, used_toks) = answer_babelea_pack_with_boost(
+                &engine, &query, &pack, "high", budget, copy_boost, &cfg,
+            );
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M budget_tok={used_toks}/{budget} gated={gated} gen={elapsed_ms:.1}ms]"
@@ -351,10 +363,20 @@ fn main() {
             println!("{ans}");
         }
         "pipe" => {
+            let (q_by_id, q_ordered): (HashMap<String, String>, Vec<String>) =
+                if let Some(qf) = queries_file.as_deref() {
+                    load_queries_sidecar(qf).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    })
+                } else {
+                    (HashMap::new(), Vec::new())
+                };
+
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
-            for line_res in stdin.lock().lines() {
+            for (line_idx, line_res) in stdin.lock().lines().enumerate() {
                 let Ok(line) = line_res else { break };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -365,23 +387,29 @@ fn main() {
                 };
                 let q = if !rec.query.is_empty() {
                     rec.query.as_str()
+                } else if let Some(found) = q_by_id.get(&rec.id) {
+                    found.as_str()
+                } else if let Some(found) = q_ordered.get(line_idx) {
+                    found.as_str()
                 } else {
                     query.as_str()
                 };
                 let t0 = Instant::now();
-                let (ans, gated, used_toks) = answer_babelea_pack_with_budget(
+                let (ans, gated, used_toks) = answer_babelea_pack_with_boost(
                     &engine,
                     q,
                     &rec.pack,
                     &rec.confidence,
                     budget,
+                    copy_boost,
                     &cfg,
                 );
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
-                    "{{\"id\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
+                    "{{\"id\":{},\"query\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
                     json_escape(&rec.id),
+                    json_escape(q),
                     json_escape(&topo_label),
                     n_agents,
                     gated,

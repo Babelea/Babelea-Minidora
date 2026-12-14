@@ -1,9 +1,12 @@
-//! Native bridge to Babelea (`babelea pipe` JSONL stream) routed through the
-//! Neveremem 100-token unlabeled compressor, dynamic $N$-agent slot partitioning,
-//! and `U4` `[EVIDENCE: INSUFFICIENT]` gate.
+//! Native bridge to Babelea (`babelea pipe` JSONL stream, `<|endoftext|>` pack delimiter,
+//! `--queries <queries.jsonl>` sidecar ID join, Neveremem 100-token compressor, and `U4` gate).
 
+use crate::engram::DEFAULT_COPY_BOOST;
 use crate::neveremem::{compress_raw_pack_to_budget, DEFAULT_NEVEREMEM_BUDGET};
 use crate::swarm::{SwarmConfig, SwarmEngine};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 pub const INSUFFICIENT_MARKER: &str = "[EVIDENCE: INSUFFICIENT]";
 pub const DEFAULT_ABSTENTION_JA: &str = "根拠情報が不足しているため判定できません。";
@@ -18,8 +21,6 @@ pub struct BabeleaPipeRecord {
     pub tokens: usize,
 }
 
-/// Distills a pack into up to `max_slots` (scaled dynamically to `N` agents) Neveremem-compliant
-/// unlabeled non-shared agent slots capped strictly at `budget_tokens` (default `100` tokens).
 pub fn split_pack_into_non_shared_slots_with_budget(
     pack: &str,
     query: &str,
@@ -35,14 +36,33 @@ pub fn split_pack_into_non_shared_slots(pack: &str, max_slots: usize) -> Vec<Str
     split_pack_into_non_shared_slots_with_budget(pack, "", max_slots, DEFAULT_NEVEREMEM_BUDGET).0
 }
 
-/// Checks Babelea's `U4` deterministic confidence gate before invoking neural generation.
 pub fn is_gated_insufficient(pack: &str, confidence: &str) -> bool {
     pack.trim_start().starts_with(INSUFFICIENT_MARKER)
         || confidence.eq_ignore_ascii_case("insufficient")
 }
 
-/// Answers a query grounded on a pack compressed through the Neveremem `<= budget_tokens` (100-token)
-/// unlabeled engine and distributed across up to `cfg.topology.max_non_shared_slots()` non-shared slots.
+/// Answers a query grounded on a Babelea `.bpack` output (delimited by `<|endoftext|>`, `\n`, or ` | `),
+/// compressed to `<= budget_tokens` (100 tokens) and synthesized via arbitrary-$N$ Swarm + ByteEngram.
+pub fn answer_babelea_pack_with_boost(
+    engine: &SwarmEngine<'_>,
+    query: &str,
+    pack: &str,
+    confidence: &str,
+    budget_tokens: usize,
+    copy_boost: f32,
+    cfg: &SwarmConfig,
+) -> (String, bool, usize) {
+    if is_gated_insufficient(pack, confidence) {
+        return (DEFAULT_ABSTENTION_JA.to_string(), true, 0);
+    }
+    let inj = compress_raw_pack_to_budget(pack, query, budget_tokens);
+    let used_toks = inj.used_tokens;
+    let max_slots = cfg.topology.max_non_shared_slots();
+    let (core_premise, evidence_slots) = inj.to_grounded_evidence_slots(max_slots);
+    let answer = engine.generate_grounded(&core_premise, &evidence_slots, query, cfg, copy_boost);
+    (answer, false, used_toks)
+}
+
 pub fn answer_babelea_pack_with_budget(
     engine: &SwarmEngine<'_>,
     query: &str,
@@ -54,11 +74,17 @@ pub fn answer_babelea_pack_with_budget(
     if is_gated_insufficient(pack, confidence) {
         return (DEFAULT_ABSTENTION_JA.to_string(), true, 0);
     }
+    let inj = compress_raw_pack_to_budget(pack, query, budget_tokens);
+    let used_toks = inj.used_tokens;
     let max_slots = cfg.topology.max_non_shared_slots();
-    let (slots, used_toks) =
-        split_pack_into_non_shared_slots_with_budget(pack, query, max_slots, budget_tokens);
-    let shared_prompt = format!("{query}  \n### アシスタント:\n");
-    let answer = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, cfg);
+    let (core_premise, evidence_slots) = inj.to_grounded_evidence_slots(max_slots);
+    let answer = engine.generate_grounded(
+        &core_premise,
+        &evidence_slots,
+        query,
+        cfg,
+        DEFAULT_COPY_BOOST,
+    );
     (answer, false, used_toks)
 }
 
@@ -80,7 +106,37 @@ pub fn answer_babelea_pack(
     (ans, gated)
 }
 
-/// Minimal zero-dependency parser for a single `babelea pipe` JSONL line.
+/// Loads a `queries.jsonl` (or plain line-per-query) sidecar file into `(id_map, ordered_list)`
+/// so `babelea pipe ... < queries.jsonl | babelea-minidora pipe --queries queries.jsonl` pairs
+/// queries seamlessly even when `babelea pipe` omits `"query"` from its output JSONL.
+pub fn load_queries_sidecar(path: &Path) -> Result<(HashMap<String, String>, Vec<String>), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read queries file {}: {e}", path.display()))?;
+    let mut by_id = HashMap::new();
+    let mut ordered = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('{') {
+            if let Ok(rec) = parse_babelea_jsonl_line(t) {
+                let id = if rec.id.is_empty() {
+                    idx.to_string()
+                } else {
+                    rec.id
+                };
+                by_id.insert(id, rec.query.clone());
+                ordered.push(rec.query);
+                continue;
+            }
+        }
+        by_id.insert(idx.to_string(), t.to_string());
+        ordered.push(t.to_string());
+    }
+    Ok((by_id, ordered))
+}
+
 pub fn parse_babelea_jsonl_line(line: &str) -> Result<BabeleaPipeRecord, String> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {

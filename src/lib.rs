@@ -3,6 +3,7 @@
 //! and `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
 pub mod babelea;
+pub mod engram;
 pub mod neveremem;
 pub mod pnrlm4;
 pub mod safetensors;
@@ -272,5 +273,17 @@ depth: surface
         rms_norm_256(&x, &w, &mut out);
         let mean_sq: f32 = out.iter().map(|v| v * v).sum::<f32>() / (E as f32);
         assert!((mean_sq - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_babelea_endoftext_delimiter_and_rgb_alignment() {
+        let bpack_out = "本番サーバーは東京へ移行した。<|endoftext|>旧サーバーは大阪であった。";
+        let inj = super::neveremem::compress_raw_pack_to_budget(bpack_out, "本番サーバー", 100);
+        assert_eq!(inj.items.len(), 2);
+        assert!(!inj.items[0].contains("endoftext"));
+        for q in ["雨が降ったら？", "APIのリージョンは？", "x"] {
+            let p = super::engram::build_aligned_assistant_prompt(q);
+            assert_eq!(p.len() % 3, 0);
+        }
     }
 }

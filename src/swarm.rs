@@ -2,6 +2,7 @@
 //! attention-free mutual communication, balanced ragged tree reduction, explicit $D$-tier
 //! hierarchies, `std::thread::scope` multi-threading, and size-invariant `RlConsensusMixer`.
 
+use crate::engram::{build_aligned_assistant_prompt, pad_str_to_rgb_boundary, ByteEngramCursor};
 use crate::pnrlm4::{pack_utf8_to_pixels, sigmoid, AgentState, Pnrlm4Model, XorShift64, E};
 use crate::safetensors::SafeTensors;
 
@@ -213,6 +214,15 @@ pub struct RlConsensusMixer {
 }
 
 impl RlConsensusMixer {
+    #[inline]
+    pub fn score_state(&self, x: &[f32; E]) -> f32 {
+        let mut s = 0.0f32;
+        for d in 0..E {
+            s += self.w_score[d] * x[d];
+        }
+        s
+    }
+
     pub fn from_safetensors(st: &SafeTensors) -> Result<Self, String> {
         Ok(Self {
             w_score: st.require("w_score", &[E])?.to_vec(),
@@ -501,6 +511,270 @@ impl<'a> SwarmEngine<'a> {
     /// Non-shared `private_contexts` are evenly partitioned across all `N` agents into balanced
     /// cohorts, with 1 deterministic anchor agent (`noise = 0.0`) per cohort and scaled stochastic
     /// exploration across sibling agents.
+
+    /// Grounded QA generation combining arbitrary-N non-shared Swarm states with
+    /// Cohort-Weighted Byte-RGB Engram Copy-Pointer (`copy_boost`) and numerically stable Softmax.
+    pub fn generate_grounded(
+        &self,
+        core_premise: &str,
+        evidence_slots: &[(String, bool)],
+        query: &str,
+        cfg: &SwarmConfig,
+        copy_boost: f32,
+    ) -> String {
+        let aligned_prompt = build_aligned_assistant_prompt(query);
+        if cfg.max_pixels == 0 {
+            return String::new();
+        }
+        if evidence_slots.is_empty() && core_premise.is_empty() {
+            return self.generate_with_non_shared_contexts(&[], &aligned_prompt, cfg);
+        }
+
+        let private_contexts: Vec<String> = if evidence_slots.is_empty() {
+            vec![core_premise.to_string()]
+        } else {
+            evidence_slots
+                .iter()
+                .map(|(txt, _)| {
+                    let raw = if core_premise.is_empty() {
+                        txt.clone()
+                    } else {
+                        format!("{core_premise}\n{txt}")
+                    };
+                    String::from_utf8_lossy(&pad_str_to_rgb_boundary(&raw)).into_owned()
+                })
+                .collect()
+        };
+
+        let b = cfg.topology.num_agents();
+        let mut states = vec![AgentState::new(); b];
+        let mut x_last = vec![[0.0f32; E]; b];
+        let (prompt_pixels, _) = pack_utf8_to_pixels(aligned_prompt.as_bytes());
+        let hw_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(b)
+            .min(32);
+
+        if b == 1 || hw_threads <= 1 {
+            for ag in 0..b {
+                init_single_agent(
+                    self.model,
+                    ag,
+                    b,
+                    &mut states[ag],
+                    &private_contexts,
+                    &prompt_pixels,
+                    cfg.noise,
+                    cfg.seed,
+                    &mut x_last[ag],
+                );
+            }
+        } else {
+            let chunk_size = (b + hw_threads - 1) / hw_threads;
+            std::thread::scope(|s| {
+                for (chunk_idx, (st_chunk, xl_chunk)) in states
+                    .chunks_mut(chunk_size)
+                    .zip(x_last.chunks_mut(chunk_size))
+                    .enumerate()
+                {
+                    let base_ag = chunk_idx * chunk_size;
+                    let model = self.model;
+                    let p_px = &prompt_pixels;
+                    let p_ctx = private_contexts.as_slice();
+                    s.spawn(move || {
+                        for (local_i, (st, xl)) in
+                            st_chunk.iter_mut().zip(xl_chunk.iter_mut()).enumerate()
+                        {
+                            init_single_agent(
+                                model,
+                                base_ag + local_i,
+                                b,
+                                st,
+                                p_ctx,
+                                p_px,
+                                cfg.noise,
+                                cfg.seed,
+                                xl,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+
+        let n_slots = evidence_slots.len();
+        let rl_biases: Option<Vec<f32>> = self.rl_mixer.map(|rl| {
+            let mut sums = vec![0.0f32; n_slots];
+            let mut cnts = vec![0usize; n_slots];
+            for (ag, xl) in x_last.iter().enumerate() {
+                if n_slots > 0 {
+                    let (sl, _, _) = assign_agent_cohort(ag, b, n_slots);
+                    sums[sl] += rl.score_state(xl).clamp(-5.0, 5.0) * 0.20;
+                    cnts[sl] += 1;
+                }
+            }
+            sums.into_iter()
+                .zip(cnts)
+                .map(|(s, c)| if c > 0 { s / (c as f32) } else { 0.0 })
+                .collect()
+        });
+
+        let mut engram = ByteEngramCursor::build(
+            self.model,
+            query,
+            evidence_slots,
+            rl_biases.as_deref(),
+            copy_boost,
+        );
+        let slot_weights = engram.slot_weights();
+        let grounded_temp = cfg.temp.min(0.12);
+        let grounded_topk = cfg.topk.min(8);
+
+        let mut x_cons = self.cohort_weighted_consensus(
+            &cfg.topology,
+            &x_last,
+            &slot_weights,
+            n_slots,
+            cfg.comm_rounds,
+        );
+        let mut h_normed = self.model.apply_final_norm(&x_cons);
+        let mut rng = XorShift64::new(cfg.seed);
+        let mut gen_bytes = Vec::with_capacity(cfg.max_pixels * 3);
+
+        for step in 0..cfg.max_pixels {
+            let engram_ref = if copy_boost > 0.0 && !engram.slots.is_empty() {
+                Some(&engram)
+            } else {
+                None
+            };
+            let rgb = self.model.decode_rgb_engram(
+                &h_normed,
+                &mut rng,
+                grounded_temp,
+                grounded_topk,
+                &[],
+                engram_ref,
+            );
+            gen_bytes.extend_from_slice(&rgb);
+
+            if engram.observe_emitted(rgb, &gen_bytes, step) {
+                break;
+            }
+            if let Some(stop_pos) = find_stop_sequence(&gen_bytes) {
+                gen_bytes.truncate(stop_pos);
+                break;
+            }
+            if step + 1 == cfg.max_pixels {
+                break;
+            }
+
+            let step_seed = cfg.seed.wrapping_add(((step + 1) as u64) * 104_729);
+            let n_ctx = private_contexts.len();
+            if b == 1 || hw_threads <= 1 {
+                for ag in 0..b {
+                    let ag_noise = agent_noise_schedule(ag, b, n_ctx, cfg.noise);
+                    x_last[ag] = self.model.step_pixel_unscaled(
+                        rgb,
+                        &mut states[ag],
+                        ag_noise,
+                        step_seed,
+                        ag,
+                    );
+                }
+            } else {
+                let chunk_size = (b + hw_threads - 1) / hw_threads;
+                std::thread::scope(|s| {
+                    for (chunk_idx, (st_chunk, xl_chunk)) in states
+                        .chunks_mut(chunk_size)
+                        .zip(x_last.chunks_mut(chunk_size))
+                        .enumerate()
+                    {
+                        let base_ag = chunk_idx * chunk_size;
+                        let model = self.model;
+                        let base_noise = cfg.noise;
+                        s.spawn(move || {
+                            for (local_i, (st, xl)) in
+                                st_chunk.iter_mut().zip(xl_chunk.iter_mut()).enumerate()
+                            {
+                                let ag = base_ag + local_i;
+                                let ag_noise = agent_noise_schedule(ag, b, n_ctx, base_noise);
+                                *xl = model.step_pixel_unscaled(rgb, st, ag_noise, step_seed, ag);
+                            }
+                        });
+                    }
+                });
+            }
+
+            x_cons = self.cohort_weighted_consensus(
+                &cfg.topology,
+                &x_last,
+                &slot_weights,
+                n_slots,
+                cfg.comm_rounds,
+            );
+            h_normed = self.model.apply_final_norm(&x_cons);
+        }
+
+        let mut text = String::from_utf8_lossy(&gen_bytes).trim().to_string();
+        if copy_boost > 0.0 {
+            if let Some(last_period) = text.rfind('。') {
+                text.truncate(last_period + '。'.len_utf8());
+            }
+        }
+        text
+    }
+
+    fn cohort_weighted_consensus(
+        &self,
+        topology: &SwarmTopology,
+        x_agents: &[[f32; E]],
+        slot_weights: &[f32],
+        n_slots: usize,
+        rounds: usize,
+    ) -> [f32; E] {
+        if slot_weights.is_empty() || n_slots == 0 || x_agents.len() <= 1 {
+            return self.consensus(topology, x_agents, rounds);
+        }
+        let b = x_agents.len();
+        let mut cent = vec![0.0f32; b];
+        linear_time_cosine_centrality(x_agents, &mut cent);
+        let mut raw_logits = vec![0.0f32; b];
+        let mut max_logit = f32::NEG_INFINITY;
+        for ag in 0..b {
+            let rl_bonus = self
+                .rl_mixer
+                .map(|rl| rl.score_state(&x_agents[ag]).clamp(-10.0, 10.0) * 0.25)
+                .unwrap_or(0.0);
+            let lg = 3.0 * cent[ag] + rl_bonus;
+            raw_logits[ag] = lg;
+            if lg > max_logit {
+                max_logit = lg;
+            }
+        }
+        let mut w_sum = 0.0f32;
+        let mut weights = vec![0.0f32; b];
+        for ag in 0..b {
+            let (sl, _, _) = assign_agent_cohort(ag, b, n_slots);
+            let prior = slot_weights
+                .get(sl)
+                .copied()
+                .unwrap_or(1.0 / (n_slots as f32));
+            let w = (raw_logits[ag] - max_logit).exp() * (prior + 1e-3);
+            weights[ag] = w;
+            w_sum += w;
+        }
+        let inv = 1.0 / w_sum.max(1e-6);
+        let mut out = [0.0f32; E];
+        for ag in 0..b {
+            let wi = weights[ag] * inv;
+            for d in 0..E {
+                out[d] += wi * x_agents[ag][d];
+            }
+        }
+        out
+    }
+
     pub fn generate_with_non_shared_contexts(
         &self,
         private_contexts: &[String],
