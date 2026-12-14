@@ -507,6 +507,9 @@ impl<'a> SwarmEngine<'a> {
         shared_prompt: &str,
         cfg: &SwarmConfig,
     ) -> String {
+        if cfg.max_pixels == 0 {
+            return String::new();
+        }
         let b = cfg.topology.num_agents();
         let mut states = vec![AgentState::new(); b];
         let mut x_last = vec![[0.0f32; E]; b];
@@ -579,6 +582,9 @@ impl<'a> SwarmEngine<'a> {
 
             if let Some(stop_pos) = find_stop_sequence(&gen_bytes[remainder.len()..]) {
                 gen_bytes.truncate(remainder.len() + stop_pos);
+                break;
+            }
+            if step + 1 == cfg.max_pixels {
                 break;
             }
 
