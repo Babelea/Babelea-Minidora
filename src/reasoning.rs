@@ -36,7 +36,7 @@ pub fn compute_whitened_span_maxsim(
     }
 
     let total_vecs: usize = q_traj.len() + slot_trajs.iter().map(|s| s.len()).sum::<usize>();
-    if total_vecs < 4 {
+    if total_vecs < 8 {
         return slot_trajs
             .iter()
             .map(|st| raw_span_maxsim(q_traj, st))
@@ -1306,39 +1306,30 @@ mod tests {
 
     #[test]
     fn test_all_but_the_top_whitened_span_maxsim_removes_anisotropy() {
-        // Construct vectors dominated by a huge common bias along dim 0 & dim 1 (anisotropic cone)
-        // while true semantic signal lives in dim 10 (slot 1) vs dim 20 (slot 0).
-        let mut q = [0.0f32; E];
-        q[0] = 10.0;
-        q[1] = 5.0;
-        q[10] = 0.8;
-        normalize_256(&mut q);
+        // Multi-pixel trajectories (4 pixels each = 16 vectors) dominated by shared anisotropic cone
+        // along dims 0..2, while true semantic token signal aligns on dims 10..13.
+        let make_seq = |bias0: f32, bias1: f32, sig_dim: usize, sig_val: f32| -> Vec<[f32; E]> {
+            (0..4)
+                .map(|t| {
+                    let mut v = [0.0f32; E];
+                    v[0] = bias0 + 0.2 * (t as f32);
+                    v[1] = bias1 - 0.15 * (t as f32);
+                    v[sig_dim + t] = sig_val;
+                    normalize_256(&mut v);
+                    v
+                })
+                .collect()
+        };
 
-        let mut s_wrong = [0.0f32; E];
-        s_wrong[0] = 12.0; // even stronger along shared bias!
-        s_wrong[1] = 6.0;
-        s_wrong[20] = 0.9;
-        normalize_256(&mut s_wrong);
+        let q_seq = make_seq(10.0, 5.0, 10, 1.2);
+        let s_wrong = make_seq(12.0, 6.0, 30, 1.3);
+        let s_right = make_seq(9.5, 4.8, 10, 1.25);
+        let s_other = make_seq(11.0, -4.0, 50, 1.4);
 
-        let mut s_right = [0.0f32; E];
-        s_right[0] = 9.0;
-        s_right[1] = 4.5;
-        s_right[10] = 0.85; // matches query's true signal dim 10
-        normalize_256(&mut s_right);
-
-        let mut s_other = [0.0f32; E];
-        s_other[0] = 11.0;
-        s_other[1] = -4.0;
-        s_other[30] = 1.0;
-        normalize_256(&mut s_other);
-
-        let scores = compute_whitened_span_maxsim(
-            &[q],
-            &[vec![s_wrong], vec![s_right], vec![s_other]],
-        );
+        let scores = compute_whitened_span_maxsim(&q_seq, &[s_wrong, s_right, s_other]);
         assert!(
-            scores[1] > scores[0],
-            "whitened SpanMaxSim should rank true signal slot above anisotropic bias slot: {scores:?}"
+            scores[1] > scores[0] && scores[1] > scores[2],
+            "whitened SpanMaxSim should rank true signal slot highest: {scores:?}"
         );
     }
 }
