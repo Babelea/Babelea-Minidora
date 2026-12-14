@@ -1,9 +1,12 @@
-//! `babelea-minidora` CLI (`v0.3.0`) — Minidora-dedicated deterministic Babelea Exoskeleton
-//! & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora` (`PNRLM4`).
+//! `babelea-minidora` CLI (`v0.3.0`) — Minidora-dedicated deterministic Babelea Exoskeleton,
+//! Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`)
+//! for 100% frozen `summerAIO/minidora` (`PNRLM4`).
 
 use babelea_minidora::babelea::{
-    answer_babelea_pack_with_profile, json_escape, parse_babelea_jsonl_line,
+    answer_babelea_pack_with_boost, answer_babelea_pack_with_profile, json_escape,
+    load_queries_sidecar, parse_babelea_jsonl_line,
 };
+use babelea_minidora::engram::{build_aligned_assistant_prompt, DEFAULT_COPY_BOOST};
 use babelea_minidora::exoskeleton::{
     load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
 };
@@ -16,31 +19,41 @@ use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
 };
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoderBackend {
+    Exoskeleton,
+    Engram,
+    Raw,
+}
+
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json]
-  babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
+  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
   babelea-minidora tune     --weights <model.safetensors> --qa <bench.jsonl> [--out tuning.json] [--agents N] [--rounds R] [--budget 100]
   babelea-minidora bench    [--agents 16,64,256] [--steps 32] [--weights <model.safetensors>] [--fanout F] [--rounds R] [--seed S]
   babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
   babelea-minidora inspect  --weights <model.safetensors>
 
-Exoskeleton & Swarm Options:
-  --agents, -n <N>      Any positive integer agent count (or comma list for bench, e.g. 16,64,256)
-  --fanout <F>          Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
-  --mode, -m <SPEC>     Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8
-  --profile <FILE>      Load/override deterministic MinidoraTuningProfile JSON (zero weight modification)
-  --raw-decode          Bypass Layer-4 Contrastive Lattice and run unconstrained raw Byte-RGB generation"
+Exoskeleton, Engram & Swarm Options:
+  --agents, -n <N>          Any positive integer agent count (or comma list for bench, e.g. 16,64,256)
+  --fanout <F>              Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
+  --mode, -m <SPEC>         Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8
+  --queries <FILE>          Sidecar queries.jsonl / line file paired by ID or index during `pipe`
+  --decoder <MODE>          Grounded decoder backend: exoskeleton (default), engram, or raw
+  --copy-boost <F>          ByteEngramCursor copy boost (passing --copy-boost selects engram unless --decoder is set)
+  --profile <FILE>          Load/override deterministic MinidoraTuningProfile JSON"
     );
 }
 
@@ -58,6 +71,7 @@ fn main() {
     let mut qa_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut memory_dir: Option<PathBuf> = None;
+    let mut queries_file: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut query = String::new();
     let mut pack = String::new();
@@ -67,7 +81,9 @@ fn main() {
     let mut tune_rounds: usize = 3;
     let mut bench_steps: usize = 32;
     let mut show_injected = false;
-    let mut raw_decode = false;
+    let mut explicit_decoder: Option<DecoderBackend> = None;
+    let mut copy_boost: f32 = DEFAULT_COPY_BOOST;
+    let mut explicit_copy_boost = false;
     let mut explicit_agents_raw: Option<String> = None;
     let mut explicit_fanout: Option<usize> = None;
     let mut cfg = SwarmConfig::default();
@@ -99,6 +115,10 @@ fn main() {
                 memory_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--queries" if i + 1 < args.len() => {
+                queries_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--prompt" | "-p" if i + 1 < args.len() => {
                 prompt = args[i + 1].clone();
                 i += 2;
@@ -115,6 +135,25 @@ fn main() {
                 budget = args[i + 1].parse().unwrap_or(DEFAULT_NEVEREMEM_BUDGET);
                 i += 2;
             }
+            "--copy-boost" if i + 1 < args.len() => {
+                copy_boost = args[i + 1].parse().unwrap_or(copy_boost);
+                explicit_copy_boost = true;
+                i += 2;
+            }
+            "--decoder" if i + 1 < args.len() => {
+                explicit_decoder = match args[i + 1].as_str() {
+                    "exoskeleton" | "exo" | "lattice" => Some(DecoderBackend::Exoskeleton),
+                    "engram" | "pointer" => Some(DecoderBackend::Engram),
+                    "raw" => Some(DecoderBackend::Raw),
+                    other => {
+                        eprintln!(
+                            "error: unknown --decoder '{other}' (expected exoskeleton, engram, or raw)"
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                i += 2;
+            }
             "--today" if i + 1 < args.len() => {
                 today = Some(args[i + 1].clone());
                 i += 2;
@@ -128,7 +167,7 @@ fn main() {
                 i += 1;
             }
             "--raw-decode" => {
-                raw_decode = true;
+                explicit_decoder = Some(DecoderBackend::Raw);
                 i += 1;
             }
             "--agents" | "-n" if i + 1 < args.len() => {
@@ -195,6 +234,12 @@ fn main() {
             }
         }
     }
+
+    let decoder = explicit_decoder.unwrap_or(if explicit_copy_boost {
+        DecoderBackend::Engram
+    } else {
+        DecoderBackend::Exoskeleton
+    });
 
     if sub != "bench" {
         if let Some(ref raw) = explicit_agents_raw {
@@ -396,6 +441,7 @@ fn main() {
     let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
     let n_agents = cfg.topology.num_agents();
     let eff_m = (n_agents as f64) * 3.42016;
+    let topo_label = cfg.topology.label();
 
     match sub {
         "ask" => {
@@ -420,77 +466,95 @@ fn main() {
                 audience.as_deref(),
             );
 
-            if raw_decode {
-                let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
-                let shared_prompt = format!("{query}  \n### アシスタント:\n");
-                let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                eprintln!(
-                    "[raw-decode topology={} agents={} eff={:.2}M mem_tok={}/{} load={:.1}ms gen={:.1}ms]",
-                    cfg.topology.label(),
-                    n_agents,
-                    eff_m,
-                    inj.used_tokens,
-                    budget,
-                    load_ms,
-                    elapsed_ms
-                );
-                println!("{ans}");
-                return;
-            }
-
-            let exo = MinidoraExoskeleton::new(&engine, profile);
-            if show_injected {
-                let compiled = exo.compile_from_injection(&inj, &query);
-                eprintln!(
-                    "--- exoskeleton micro-slots ({}/{} tok, style={:?}, slow_dims={}) ---",
-                    inj.used_tokens,
-                    budget,
-                    compiled.style,
-                    exo.slow_channel_count()
-                );
-                for (si, sl) in compiled.slots.iter().enumerate() {
+            match decoder {
+                DecoderBackend::Raw => {
+                    let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
+                    let aligned_prompt = build_aligned_assistant_prompt(&query);
+                    let ans = engine.generate_with_non_shared_contexts(&slots, &aligned_prompt, &cfg);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     eprintln!(
-                        "  [slot {si} role={:?} px={}] {}",
-                        sl.role,
-                        sl.aligned_pixels.len(),
-                        sl.text
+                        "[raw-decode topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                        inj.used_tokens, budget
                     );
+                    println!("{ans}");
+                }
+                DecoderBackend::Engram => {
+                    let (core_premise, evidence_slots) =
+                        inj.to_grounded_evidence_slots(cfg.topology.max_non_shared_slots());
+                    if show_injected {
+                        eprintln!(
+                            "--- injected ({}/{} tok, {} evidence slots -> {} agents) ---",
+                            inj.used_tokens,
+                            budget,
+                            evidence_slots.len(),
+                            n_agents
+                        );
+                        if !core_premise.is_empty() {
+                            eprintln!("  [core] {core_premise}");
+                        }
+                        for (si, (sl, elig)) in evidence_slots.iter().enumerate() {
+                            let kind = if *elig { "fact/ep" } else { "intent" };
+                            eprintln!("  [slot {si} ({kind})] {sl}");
+                        }
+                    }
+                    let ans = engine.generate_grounded(
+                        &core_premise,
+                        &evidence_slots,
+                        &query,
+                        &cfg,
+                        copy_boost,
+                    );
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[engram topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                        inj.used_tokens,
+                        budget,
+                        evidence_slots.len()
+                    );
+                    println!("{ans}");
+                }
+                DecoderBackend::Exoskeleton => {
+                    let exo = MinidoraExoskeleton::new(&engine, profile);
+                    if show_injected {
+                        let compiled = exo.compile_from_injection(&inj, &query);
+                        eprintln!(
+                            "--- exoskeleton micro-slots ({}/{} tok, style={:?}, slow_dims={}) ---",
+                            inj.used_tokens,
+                            budget,
+                            compiled.style,
+                            exo.slow_channel_count()
+                        );
+                        for (si, sl) in compiled.slots.iter().enumerate() {
+                            eprintln!(
+                                "  [slot {si} role={:?} px={}] {}",
+                                sl.role,
+                                sl.aligned_pixels.len(),
+                                sl.text
+                            );
+                        }
+                    }
+                    let out = exo.answer_injection(&query, &inj, &cfg);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[exoskeleton topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} res={:.3} gated={} load={load_ms:.1}ms exec={elapsed_ms:.1}ms]",
+                        out.used_tokens, budget, out.active_slots, out.top_resonance, out.gated
+                    );
+                    println!("{}", out.answer);
                 }
             }
-            let out = exo.answer_injection(&query, &inj, &cfg);
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "[exoskeleton topology={} agents={} eff={:.2}M mem_tok={}/{} slots={} res={:.3} gated={} load={:.1}ms exec={:.1}ms]",
-                cfg.topology.label(),
-                n_agents,
-                eff_m,
-                out.used_tokens,
-                budget,
-                out.active_slots,
-                out.top_resonance,
-                out.gated,
-                load_ms,
-                elapsed_ms
-            );
-            println!("{}", out.answer);
         }
         "generate" => {
             if prompt.is_empty() {
                 eprintln!("error: --prompt <text> is required for generate");
                 std::process::exit(1);
             }
-            let formatted = format!("### ユーザー:\n{prompt}  \n### アシスタント:\n");
+            let aligned = build_aligned_assistant_prompt(&prompt);
             let t0 = Instant::now();
-            let ans = engine.generate_with_non_shared_contexts(&[], &formatted, &cfg);
+            let ans = engine.generate_with_non_shared_contexts(&[], &aligned, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[topology={} agents={} eff={:.2}M load={:.1}ms gen={:.1}ms]",
-                cfg.topology.label(),
-                n_agents,
-                eff_m,
-                load_ms,
-                elapsed_ms
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
+                n_agents * 4
             );
             println!("{ans}");
         }
@@ -500,29 +564,36 @@ fn main() {
                 std::process::exit(1);
             }
             let t0 = Instant::now();
-            let (ans, gated, used_toks) = answer_babelea_pack_with_profile(
-                &engine, &query, &pack, "high", budget, &profile, &cfg,
-            );
+            let (ans, gated, used_toks) = match decoder {
+                DecoderBackend::Engram => answer_babelea_pack_with_boost(
+                    &engine, &query, &pack, "high", budget, copy_boost, &cfg,
+                ),
+                _ => answer_babelea_pack_with_profile(
+                    &engine, &query, &pack, "high", budget, &profile, &cfg,
+                ),
+            };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[exoskeleton topology={} agents={} eff={:.2}M budget_tok={}/{} gated={} exec={:.1}ms]",
-                cfg.topology.label(),
-                n_agents,
-                eff_m,
-                used_toks,
-                budget,
-                gated,
-                elapsed_ms
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M budget_tok={used_toks}/{budget} gated={gated} exec={elapsed_ms:.1}ms]"
             );
             println!("{ans}");
         }
         "pipe" => {
+            let (q_by_id, q_ordered): (HashMap<String, String>, Vec<String>) =
+                if let Some(qf) = queries_file.as_deref() {
+                    load_queries_sidecar(qf).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    })
+                } else {
+                    (HashMap::new(), Vec::new())
+                };
+
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
             let exo = MinidoraExoskeleton::new(&engine, profile);
-            let topo_label = cfg.topology.label();
-            for line_res in stdin.lock().lines() {
+            for (line_idx, line_res) in stdin.lock().lines().enumerate() {
                 let Ok(line) = line_res else { break };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -533,23 +604,45 @@ fn main() {
                 };
                 let q = if !rec.query.is_empty() {
                     rec.query.as_str()
+                } else if let Some(found) = q_by_id.get(&rec.id) {
+                    found.as_str()
+                } else if let Some(found) = q_ordered.get(line_idx) {
+                    found.as_str()
                 } else {
                     query.as_str()
                 };
                 let t0 = Instant::now();
-                let res = exo.answer_raw_pack(q, &rec.pack, &rec.confidence, budget, &cfg);
+                let (ans, gated, used_toks, res_score) = match decoder {
+                    DecoderBackend::Engram => {
+                        let (a, g, u) = answer_babelea_pack_with_boost(
+                            &engine,
+                            q,
+                            &rec.pack,
+                            &rec.confidence,
+                            budget,
+                            copy_boost,
+                            &cfg,
+                        );
+                        (a, g, u, 1.0f32)
+                    }
+                    _ => {
+                        let r = exo.answer_raw_pack(q, &rec.pack, &rec.confidence, budget, &cfg);
+                        (r.answer, r.gated, r.used_tokens, r.top_resonance)
+                    }
+                };
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
-                    "{{\"id\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"resonance\":{:.4},\"hits\":{},\"reader_latency_us\":{}}}",
+                    "{{\"id\":{},\"query\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"resonance\":{:.4},\"hits\":{},\"reader_latency_us\":{}}}",
                     json_escape(&rec.id),
+                    json_escape(q),
                     json_escape(&topo_label),
                     n_agents,
-                    res.gated,
-                    json_escape(&res.answer),
-                    res.used_tokens,
+                    gated,
+                    json_escape(&ans),
+                    used_toks,
                     budget,
-                    res.top_resonance,
+                    res_score,
                     rec.hits,
                     reader_us
                 );

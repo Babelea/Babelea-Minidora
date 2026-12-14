@@ -294,11 +294,9 @@ impl<'a> MinidoraExoskeleton<'a> {
         let style = infer_query_style(query);
         let q_units = extract_content_units(query);
         let asks_past = query_asks_past(query);
-        let normalized_pack = if raw_pack.contains("\\n") {
-            raw_pack.replace("\\n", "\n")
-        } else {
-            raw_pack.to_string()
-        };
+        let normalized_pack = raw_pack
+            .replace("<|endoftext|>", "\n")
+            .replace("\\n", "\n");
 
         let mut candidates: Vec<(f32, usize, String, SlotRole)> = Vec::new();
         for (ord, chunk) in normalized_pack
@@ -585,7 +583,8 @@ impl<'a> MinidoraExoskeleton<'a> {
         let mut max_logit = f32::NEG_INFINITY;
         for k in 0..active_k {
             let shift = l2_distance_256(&cohort_x[k], &null_x) / (E as f32).sqrt();
-            let lg = self.profile.inter_cohort_temp * compiled.slots[k].resonance + 0.35 * shift;
+            let rl_bonus = self.engine.rl_mixer.map(|rl| rl.score_state(&cohort_x[k]).clamp(-5.0, 5.0) * 0.25).unwrap_or(0.0);
+            let lg = self.profile.inter_cohort_temp * compiled.slots[k].resonance + 0.35 * shift + rl_bonus;
             if lg > max_logit {
                 max_logit = lg;
             }

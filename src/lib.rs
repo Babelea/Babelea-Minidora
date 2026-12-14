@@ -1,9 +1,10 @@
 //! `babelea-minidora` (`v0.3.0`): Zero-dependency Rust Minidora-dedicated deterministic
-//! Exoskeleton & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`) powered by a built-in
-//! **Neveremem 100-token deterministic memory engine** for 100% frozen `summerAIO/minidora`
-//! (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
+//! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
+//! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
+//! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
 pub mod babelea;
+pub mod engram;
 pub mod exoskeleton;
 pub mod neveremem;
 pub mod pnrlm4;
@@ -353,6 +354,16 @@ depth: surface
                 "玄関の傘立てに青い折りたたみ傘を常備している。".into(),
                 "雨の日の外出の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。".into(),
             ],
+            typed_items: vec![
+                (
+                    "玄関の傘立てに青い折りたたみ傘を常備している。".into(),
+                    EntryType::Fact,
+                ),
+                (
+                    "雨の日の外出の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。".into(),
+                    EntryType::Intention,
+                ),
+            ],
             used_tokens: 80,
             selected_ids: vec!["c1".into(), "f1".into(), "i1".into()],
         };
@@ -370,7 +381,6 @@ depth: surface
         let mut cfg = SwarmConfig::default();
         cfg.topology = SwarmTopology::parse("17").unwrap();
 
-        // Factual location question ("どこにありますか？") returns the location fact, not standalone intention
         let loc_ans = exo.answer_injection("傘はどこにありますか？", &inj, &cfg);
         assert!(
             loc_ans.answer.contains("玄関の傘立て"),
@@ -378,7 +388,7 @@ depth: surface
             loc_ans.answer
         );
 
-        let pack = "[CURRENT] 本番環境は東京リージョンで稼働している。\n[PAST] 旧環境は大阪リージョンだった。";
+        let pack = "[CURRENT] 本番環境は東京リージョンで稼働している。<|endoftext|>[PAST] 旧環境は大阪リージョンだった。";
         let curr_ans = exo.answer_raw_pack("本番環境はどこで動いていますか？", pack, "high", 100, &cfg);
         assert!(!curr_ans.gated);
         assert!(
@@ -423,5 +433,17 @@ depth: surface
         )
         .unwrap();
         assert_eq!(case.gold_answer, "A");
+    }
+
+    #[test]
+    fn test_babelea_endoftext_delimiter_and_rgb_alignment() {
+        let bpack_out = "本番サーバーは東京へ移行した。<|endoftext|>旧サーバーは大阪であった。";
+        let inj = super::neveremem::compress_raw_pack_to_budget(bpack_out, "本番サーバー", 100);
+        assert_eq!(inj.items.len(), 2);
+        assert!(!inj.items[0].contains("endoftext"));
+        for q in ["雨が降ったら？", "APIのリージョンは？", "x"] {
+            let p = super::engram::build_aligned_assistant_prompt(q);
+            assert_eq!(p.len() % 3, 0);
+        }
     }
 }

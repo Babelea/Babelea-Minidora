@@ -4,6 +4,7 @@
 //! model with intra-pixel autoregressive sub-byte cascade (`r -> g -> b`) and built-in
 //! Xorshift32 stochastic state exploration matching the upstream CUDA kernel.
 
+use crate::engram::ByteEngramCursor;
 use crate::safetensors::SafeTensors;
 
 pub const E: usize = 256;
@@ -398,6 +399,84 @@ impl Pnrlm4Model {
         matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
         let b = sample_topk(&logits, rng, temp, topk);
 
+        [r, g, b]
+    }
+
+    /// Grounded Byte-RGB cascade decoder with optional MAX-pooled `ByteEngramCursor` pointer boosts.
+    pub fn decode_rgb_engram(
+        &self,
+        h_normed: &[f32; E],
+        rng: &mut XorShift64,
+        temp: f32,
+        topk: usize,
+        forced_prefix: &[u8],
+        engram: Option<&ByteEngramCursor>,
+    ) -> [u8; 3] {
+        let Some(eng) = engram else {
+            return self.decode_rgb(h_normed, rng, temp, topk, forced_prefix);
+        };
+        let mut logits = [0.0f32; V];
+        let mut boost = [0.0f32; V];
+        let cands = if forced_prefix.is_empty() {
+            eng.compute_r_boosts(&mut boost)
+        } else {
+            Vec::new()
+        };
+
+        let mask_ctrl = |lg: &mut [f32; V]| {
+            for (b, v) in lg.iter_mut().enumerate().take(0x20) {
+                if b != 0x0A && b != 0x09 {
+                    *v = -1.0e9;
+                }
+            }
+            lg[0x7F] = -1.0e9;
+        };
+
+        let r = if !forced_prefix.is_empty() {
+            forced_prefix[0]
+        } else {
+            matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+            for i in 0..V {
+                logits[i] += boost[i];
+            }
+            mask_ctrl(&mut logits);
+            sample_topk(&logits, rng, temp, topk)
+        };
+
+        let mut rh = [0.0f32; E];
+        let r_off = (r as usize) * E;
+        for d in 0..E {
+            rh[d] = h_normed[d] + self.cr[r_off + d];
+        }
+
+        let g = if forced_prefix.len() >= 2 {
+            forced_prefix[1]
+        } else {
+            matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+            if !cands.is_empty() {
+                ByteEngramCursor::compute_g_boosts(&cands, r, &mut boost);
+                for i in 0..V {
+                    logits[i] += boost[i];
+                }
+            }
+            mask_ctrl(&mut logits);
+            sample_topk(&logits, rng, temp, topk)
+        };
+
+        let mut rgh = [0.0f32; E];
+        let g_off = (g as usize) * E;
+        for d in 0..E {
+            rgh[d] = rh[d] + self.cg[g_off + d];
+        }
+        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        if !cands.is_empty() {
+            ByteEngramCursor::compute_b_boosts(&cands, r, g, &mut boost);
+            for i in 0..V {
+                logits[i] += boost[i];
+            }
+        }
+        mask_ctrl(&mut logits);
+        let b = sample_topk(&logits, rng, temp, topk);
         [r, g, b]
     }
 }
