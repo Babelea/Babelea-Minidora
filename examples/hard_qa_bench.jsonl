@@ -1,0 +1,40 @@
+{"id":"temp-01","query":"本番環境はどこで動いていますか？","pack":"[PAST] 旧本番環境は大阪リージョンだった。<|endoftext|>[CURRENT] 本番環境は東京リージョンで稼働している。\n予算上限は月額5万円である。","answer":"本番環境は東京リージョンで稼働しています。","abstain":false}
+{"id":"temp-02","query":"旧本番環境はどこでしたか？","pack":"[CURRENT] 本番環境は東京リージョンで稼働している。<|endoftext|>[PAST] 旧本番環境は大阪リージョンだった。","answer":"旧本番環境は大阪リージョンでした。","abstain":false}
+{"id":"temp-03","query":"現在のメインデータベースは何ですか？","pack":"[PAST] 以前はMySQL 5.7で運用していた。\n[CURRENT] 現在のメインデータベースはPostgreSQL 16である。","answer":"現在のメインデータベースはPostgreSQL 16です。","abstain":false}
+{"id":"temp-04","query":"以前は何で運用していましたか？","pack":"[CURRENT] 現在のメインデータベースはPostgreSQL 16である。\n[PAST] 以前はMySQL 5.7で運用していた。","answer":"以前はMySQL 5.7で運用していました。","abstain":false}
+{"id":"temp-05","query":"定例ミーティングは何曜日ですか？","pack":"[PAST] 旧定例ミーティングは毎週火曜日だった。\n[CURRENT] 定例ミーティングは毎週木曜日の15時である。","answer":"定例ミーティングは毎週木曜日の15時です。","abstain":false}
+{"id":"temp-06","query":"京都の宿はいつ予約した？","pack":"昨日京都の宿を予約した [2026-12-09]。\n宿の場所は嵐山である。","answer":"昨日京都の宿を予約した [2026-12-09]。","abstain":false}
+{"id":"temp-07","query":"Where is the staging API hosted now?","pack":"[PAST] Previously the staging API was hosted in Oregon.<|endoftext|>[CURRENT] The staging API is hosted in Frankfurt.","answer":"The staging API is hosted in Frankfurt.","abstain":false}
+{"id":"temp-08","query":"Where was the staging API hosted previously?","pack":"[CURRENT] The staging API is hosted in Frankfurt.<|endoftext|>[PAST] Previously the staging API was hosted in Oregon.","answer":"Previously the staging API was hosted in Oregon.","abstain":false}
+{"id":"conf-01","query":"博物館の入館料はいくらですか？","pack":"博物館の入館料は8ドルである。\n駐車場の料金は4ドルである。","answer":"博物館の入館料は8ドルです。","abstain":false}
+{"id":"conf-02","query":"駐車場の料金はいくらですか？","pack":"博物館の入館料は8ドルである。\n駐車場の料金は4ドルである。","answer":"駐車場の料金は4ドルです。","abstain":false}
+{"id":"conf-03","query":"駐車場は無料ですか？","pack":"駐車場は無料ではない。\n美術館のロッカーは無料で利用できる。","answer":"駐車場は無料ではありません。","abstain":false}
+{"id":"conf-04","query":"公開APIのポート番号はいくつですか？","pack":"公開APIのポート番号は8080である。\n内部管理メトリクスのポート番号は9090である。","answer":"公開APIのポート番号は8080です。","abstain":false}
+{"id":"conf-05","query":"内部管理メトリクスのポート番号はいくつですか？","pack":"公開APIのポート番号は8080である。\n内部管理メトリクスのポート番号は9090である。","answer":"内部管理メトリクスのポート番号は9090です。","abstain":false}
+{"id":"conf-06","query":"外部からのSSH接続は可能ですか？","pack":"外部からのSSH接続は許可されていない。\nVPN経由のHTTPS接続のみ許可されている。","answer":"外部からのSSH接続は許可されていません。","abstain":false}
+{"id":"conf-07","query":"相手の食事の好みは？","pack":"相手は辛い料理が好きだが激辛は避けている。\nコーヒーはブラックで飲む。","answer":"相手は辛い料理が好きだが激辛は避けている。","abstain":false}
+{"id":"conf-08","query":"白波会館の会議室予約は何時から何時までですか？","pack":"白波会館の会議室予約は10時49分から11時22分までである。\n受付の開館は9時00分である。","answer":"白波会館の会議室予約は10時49分から11時22分までです。","abstain":false}
+{"id":"int-01","query":"雨が降ったらどうする？","pack":"玄関の傘立てに青い折りたたみ傘を常備している。\n雨の日の外出の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。","answer":"玄関の傘立てに青い折りたたみ傘を常備しているので、折りたたみ傘を持っていくとよい。","abstain":false}
+{"id":"int-02","query":"傘はどこにありますか？","pack":"玄関の傘立てに青い折りたたみ傘を常備している。\n雨の日の外出の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。","answer":"玄関の傘立てに青い折りたたみ傘を常備しています。","abstain":false}
+{"id":"int-03","query":"京都旅行の宿はどうしようか？","pack":"京都旅行の第一候補は嵐山の温泉旅館である。\n次に京都の話題が出たら嵐山の温泉旅館を提案するつもりだ。","answer":"京都旅行の第一候補は嵐山の温泉旅館である。嵐山の温泉旅館を提案するとよい。","abstain":false}
+{"id":"int-04","query":"京都旅行の第一候補はどこですか？","pack":"京都旅行の第一候補は嵐山の温泉旅館である。\n次に京都の話題が出たら嵐山の温泉旅館を提案するつもりだ。","answer":"京都旅行の第一候補は嵐山の温泉旅館です。","abstain":false}
+{"id":"int-05","query":"本番デプロイ前にどうすればいいですか？","pack":"デプロイ前にはステージングでE2Eテストを通す規則である。\nデプロイの相談されたら先にE2Eテストを実行するよう伝えるつもりだ。","answer":"デプロイ前にはステージングでE2Eテストを通す規則です。先にE2Eテストを実行するとよいです。","abstain":false}
+{"id":"int-06","query":"デプロイ前の規則は何ですか？","pack":"デプロイ前にはステージングでE2Eテストを通す規則である。\nデプロイの相談されたら先にE2Eテストを実行するよう伝えるつもりだ。","answer":"デプロイ前にはステージングでE2Eテストを通す規則です。","abstain":false}
+{"id":"int-07","query":"深夜メンテのときはどうしたらいい？","pack":"深夜メンテナンス中はバッチジョブを停止している。\n深夜メンテの話題が出たらバッチ再開を確認するよう気にかけるつもりだ。","answer":"深夜メンテナンス中はバッチジョブを停止しているので、バッチ再開を確認するとよい。","abstain":false}
+{"id":"int-08","query":"深夜メンテナンス中は何を停止していますか？","pack":"深夜メンテナンス中はバッチジョブを停止している。\n深夜メンテの話題が出たらバッチ再開を確認するよう気にかけるつもりだ。","answer":"深夜メンテナンス中はバッチジョブを停止しています。","abstain":false}
+{"id":"u4-01","query":"火星の重力加速度はいくつですか？","pack":"本番環境は東京リージョンで稼働している。\n玄関の傘立てに青い折りたたみ傘を常備している。","answer":"","abstain":true}
+{"id":"u4-02","query":"APIのレート制限はどのくらいですか？","pack":"[EVIDENCE: INSUFFICIENT]","answer":"","abstain":true}
+{"id":"u4-03","query":"本番環境の月額コストはいくらですか？","pack":"本番環境は東京リージョンで稼働している。\n本番環境のOSはUbuntuである。","answer":"","abstain":true}
+{"id":"u4-04","query":"白波会館の駐車場料金はいくらですか？","pack":"白波会館の入口は南側にある。\n白波会館は鉄筋コンクリート造である。","answer":"","abstain":true}
+{"id":"u4-05","query":"京都旅行の予約日はいつですか？","pack":"京都旅行の第一候補は嵐山の温泉旅館である。\n京都では抹茶スイーツを食べたい。","answer":"","abstain":true}
+{"id":"u4-06","query":"ステージング環境のSSL証明書の有効期限はいつですか？","pack":"ステージング環境は大阪リージョンにある。","answer":"","abstain":true}
+{"id":"u4-07","query":"What is the monthly cost of the Frankfurt server?","pack":"The staging API is hosted in Frankfurt.<|endoftext|>The service runs on Rust 2021.","answer":"","abstain":true}
+{"id":"u4-08","query":"博物館の電話番号は何番ですか？","pack":"博物館の入館料は8ドルである。\n博物館は南口から徒歩で向かう。","answer":"","abstain":true}
+{"id":"en-01","query":"What checksum algorithm does the WAL use?","pack":"The vector index uses Block-Max WAND.<|endoftext|>The WAL checksum uses FNV-1a.","answer":"The WAL checksum uses FNV-1a.","abstain":false}
+{"id":"en-02","query":"What indexing algorithm does the vector index use?","pack":"The vector index uses Block-Max WAND.<|endoftext|>The WAL checksum uses FNV-1a.","answer":"The vector index uses Block-Max WAND.","abstain":false}
+{"id":"en-03","query":"How long does getUserById cache profiles?","pack":"getUserById caches user profiles in Redis for 300 seconds.<|endoftext|>Auth tokens expire after 24 hours.","answer":"getUserById caches user profiles in Redis for 300 seconds.","abstain":false}
+{"id":"en-04","query":"Where does getUserById cache user profiles?","pack":"getUserById caches user profiles in Redis for 300 seconds.<|endoftext|>Static assets live on CDN.","answer":"getUserById caches user profiles in Redis for 300 seconds.","abstain":false}
+{"id":"en-05","query":"Are backups stored in S3?","pack":"Database backups are not stored in S3; backups use Google Cloud Storage.","answer":"Database backups are not stored in S3; backups use Google Cloud Storage.","abstain":false}
+{"id":"en-06","query":"Minidoraの物理パラメータ数はいくつですか？","pack":"Minidoraの物理パラメータ数は3420160である。<|endoftext|>隠れ層サイズは256次元である。","answer":"Minidoraの物理パラメータ数は3420160です。","abstain":false}
+{"id":"en-07","query":"Minidoraの隠れ層サイズはいくつですか？","pack":"Minidoraの物理パラメータ数は3420160である。<|endoftext|>隠れ層サイズは256次元である。","answer":"Minidoraの隠れ層サイズは256次元です。","abstain":false}
+{"id":"en-08","query":"インフラ担当者は誰ですか？","pack":"月額インフラ予算の上限は5万円である。<|endoftext|>インフラ担当者は佐藤である。","answer":"インフラ担当者は佐藤です。","abstain":false}

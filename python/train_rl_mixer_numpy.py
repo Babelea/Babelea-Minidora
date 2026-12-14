@@ -1,14 +1,16 @@
 """Zero-PyTorch pure-NumPy GRPO / Policy-Gradient trainer for `RlConsensusMixer` (131,328 params).
 
-Trains `w_score` (256), `w_gate` (256x256), and `w_msg` (256x256) directly on real `summerAIO/minidora`
-256-dim pre-`nf` post-query hidden states across multi-slot fact + distractor episodes with randomized
-swarm sizes `N in {4, 8, 13, 17, 24}`, exporting `rl_mixer.safetensors` for the Rust runtime.
+Supports loading arbitrary QA benchmark JSONL files (`--qa examples/hard_qa_bench.jsonl`) in addition
+to built-in multi-slot episodes, training `w_score` (256), `w_gate` (256x256), and `w_msg` (256x256)
+directly on frozen `summerAIO/minidora` 256-dim representations across randomized swarm sizes
+`N in {4, 8, 13, 17, 24, 32}`, and exporting `rl_mixer.safetensors` for the Rust runtime.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 import time
 from pathlib import Path
@@ -73,14 +75,6 @@ def pad_rgb(s: str) -> np.ndarray:
     return np.frombuffer(b, dtype=np.uint8).reshape(1, -1, 3)
 
 
-def aligned_prompt(q: str) -> np.ndarray:
-    for sp in ("  ", "   ", " "):
-        b = f"{q}{sp}\n### アシスタント:\n".encode("utf-8")
-        if len(b) % 3 == 0:
-            return np.frombuffer(b, dtype=np.uint8).reshape(1, -1, 3)
-    return pad_rgb(f"{q}\n### アシスタント:\n")
-
-
 class MiniEncoder:
     def __init__(self, st_path: str):
         w = load_safetensors_numpy(st_path)
@@ -99,14 +93,14 @@ class MiniEncoder:
                 "wd_T": w[f"blks.{i}.wd"].T.copy(),
             })
 
-    def encode_pair(self, fact_text: str, query_text: str) -> tuple[np.ndarray, np.ndarray]:
-        """Returns `(post_query_x_last, pure_fact_x_last)` in R^256."""
+    def encode_query_first_fork(self, query_text: str, slot_text: str) -> np.ndarray:
+        """Matches Exoskeleton Layer-3 Query-First State Fork (`### ユーザー:\\n{query}` -> `\\n{slot}`)."""
         hs = [np.zeros((1, 256), dtype=np.float32) for _ in range(4)]
-        f_px = pad_rgb(fact_text)
-        x_f, hs = self._run(f_px, hs)
-        q_px = aligned_prompt(query_text)
-        x_q, _ = self._run(q_px, hs)
-        return x_q[0, -1], x_f[0, -1]
+        q_px = pad_rgb(f"### ユーザー:\n{query_text}")
+        _, hs = self._run(q_px, hs)
+        s_px = pad_rgb(f"\n{slot_text}")
+        x_s, _ = self._run(s_px, hs)
+        return x_s[0, -1]
 
     def _run(self, px: np.ndarray, hs: list[np.ndarray]):
         B, C, _ = px.shape
@@ -129,7 +123,7 @@ class MiniEncoder:
         return x, nh
 
 
-EPISODES = [
+DEFAULT_EPISODES = [
     ("本番APIサーバーのリージョンはどこですか？", 0, [
         "本番APIサーバーは2026年12月に東京リージョンへ移行完了した。",
         "旧本番APIサーバーは2025年まで大阪リージョンで稼働していた。",
@@ -142,54 +136,92 @@ EPISODES = [
         "月額インフラ予算の上限は5万円で、インフラ担当者は佐藤である。",
         "京都旅行では嵐山の温泉旅館に宿泊する予定である。",
     ]),
-    ("インフラ担当者と月額予算の上限は？", 1, [
-        "本番APIサーバーは2026年12月に東京リージョンへ移行完了した。",
-        "月額インフラ予算の上限は5万円で、インフラ担当者は佐藤である。",
-        "玄関の傘立てには青い折りたたみ傘を常備している。",
-        "相手は辛い料理が好きだが激辛は避けている。",
-    ]),
-    ("雨が降ったらどの傘を使えばいいですか？", 2, [
-        "本番APIサーバーは2026年12月に東京リージョンへ移行完了した。",
-        "白波会館の会議室予約は10時49分から11時22分までである。",
-        "玄関の傘立てには青い折りたたみ傘を常備している。",
-        "共用洗濯機の運転は静音時間帯の遵守が条件である。",
-    ]),
-    ("相手の食事の好みは？", 3, [
-        "旧本番APIサーバーは大阪リージョンで稼働していた。",
-        "玄関の傘立てには青い折りたたみ傘を常備している。",
-        "月額インフラ予算の上限は5万円である。",
-        "相手は辛い料理が好きだが激辛は避けている。",
-    ]),
-    ("京都旅行の宿泊先はどこを検討している？", 1, [
-        "白波会館の入口は南側にある。",
-        "京都旅行の宿泊先として嵐山の温泉旅館を検討している。",
-        "インフラ担当者は佐藤である。",
-        "玄関の傘立てには青い折りたたみ傘を常備している。",
-    ]),
 ]
 
 
-def train_grpo_numpy(weights_path: str, out_path: str, epochs: int = 240, lr: float = 0.04) -> None:
+def char_f1_simple(a: str, b: str) -> float:
+    ac = [c for c in a if not c.isspace()]
+    bc = [c for c in b if not c.isspace()]
+    if not ac or not bc:
+        return 0.0
+    used = [False] * len(bc)
+    common = 0
+    for c in ac:
+        for j, d in enumerate(bc):
+            if not used[j] and c.lower() == d.lower():
+                used[j] = True
+                common += 1
+                break
+    if common == 0:
+        return 0.0
+    p, r = common / len(ac), common / len(bc)
+    return 2 * p * r / (p + r)
+
+
+def build_episodes_from_jsonl(qa_path: Path) -> list[tuple[str, int, list[str]]]:
+    records = []
+    pool_sentences = []
+    for line in qa_path.read_text(encoding="utf-8").splitlines():
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        obj = json.loads(t)
+        raw_pack = obj.get("pack", "").replace("<|endoftext|>", "\n").replace("\\n", "\n")
+        sents = []
+        for chunk in raw_pack.split("\n"):
+            s = re.sub(r"^(\[CURRENT\]|\[PAST\]|根拠:|記憶:)\s*", "", chunk.strip())
+            if s and s != "[EVIDENCE: INSUFFICIENT]":
+                sents.append(s)
+                if s not in pool_sentences:
+                    pool_sentences.append(s)
+        if not obj.get("abstain", False) and obj.get("answer") and sents:
+            records.append((obj["query"], obj["answer"], sents))
+
+    rng = np.random.default_rng(42)
+    episodes = []
+    for idx, (q, ans, sents) in enumerate(records):
+        # Identify gold sentence with highest F1 overlap against gold answer
+        best_i = int(np.argmax([char_f1_simple(s, ans) for s in sents]))
+        gold_sent = sents[best_i]
+        distractors = [s for i, s in enumerate(sents) if i != best_i]
+        while len(distractors) < 3 and len(pool_sentences) > 4:
+            cand = pool_sentences[int(rng.integers(0, len(pool_sentences)))]
+            if cand != gold_sent and cand not in distractors:
+                distractors.append(cand)
+        choices = distractors[:3]
+        gold_pos = idx % (len(choices) + 1)
+        choices.insert(gold_pos, gold_sent)
+        episodes.append((q, gold_pos, choices))
+    return episodes
+
+
+def train_grpo_numpy(
+    weights_path: str,
+    out_path: str,
+    qa_jsonl: str | None = None,
+    epochs: int = 260,
+    lr: float = 0.045,
+) -> None:
     t0 = time.perf_counter()
     enc = MiniEncoder(weights_path)
     rng = np.random.default_rng(2026)
 
-    # Cache post-query hidden states x_last (256,) and pure target vectors for each episode
+    episodes = list(DEFAULT_EPISODES)
+    if qa_jsonl:
+        loaded = build_episodes_from_jsonl(Path(qa_jsonl))
+        if loaded:
+            episodes = loaded
+
     cached = []
-    for q, gold_idx, facts in EPISODES:
-        xs = []
-        fs = []
-        for f in facts:
-            xq, xf = enc.encode_pair(f, q)
-            xs.append(xq)
-            fs.append(xf)
-        cached.append((gold_idx, np.stack(xs, axis=0), np.stack(fs, axis=0)))  # (4, 256)
+    for q, gold_idx, facts in episodes:
+        xs = [enc.encode_query_first_fork(q, f) for f in facts]
+        cached.append((gold_idx, np.stack(xs, axis=0)))
 
     w_score = np.zeros(256, dtype=np.float32)
-    w_gate = (rng.standard_normal((256, 256)) * (256**-0.5) * 0.1).astype(np.float32)
+    w_gate = (rng.standard_normal((256, 256)) * (256**-0.5) * 0.08).astype(np.float32)
     w_msg = np.eye(256, dtype=np.float32) * 0.25
 
-    swarm_sizes = [4, 8, 13, 17, 24]
+    swarm_sizes = [4, 8, 13, 17, 24, 32]
     acc_init = 0.0
 
     for ep in range(epochs):
@@ -197,53 +229,52 @@ def train_grpo_numpy(weights_path: str, out_path: str, epochs: int = 240, lr: fl
         grad_msg = np.zeros_like(w_msg)
         correct = 0
 
-        for gold_idx, X4, _ in cached:
+        for gold_idx, Xk in cached:
+            K = Xk.shape[0]
             N = int(rng.choice(swarm_sizes))
-            # Assign N agents across 4 cohorts with stochastic exploration perturbation
-            slots = [min(3, (ag * 4) // N) for ag in range(N)]
+            slots = [min(K - 1, (ag * K) // N) for ag in range(N)]
             X_ag = np.empty((N, 256), dtype=np.float32)
             for ag in range(N):
                 noise = 0.0 if (ag == 0 or slots[ag] != slots[ag - 1]) else 0.03
-                X_ag[ag] = X4[slots[ag]] + rng.standard_normal(256).astype(np.float32) * noise
+                X_ag[ag] = Xk[slots[ag]] + rng.standard_normal(256).astype(np.float32) * noise
 
             unit = X_ag / (np.linalg.norm(X_ag, axis=-1, keepdims=True) + 1e-6)
             cent = np.sum(unit * np.mean(unit, axis=0, keepdims=True), axis=-1)
-            scores = 4.0 * cent + (X_ag @ w_score)
+            scores = 3.5 * cent + (X_ag @ w_score)
             probs = np.exp(scores - np.max(scores))
             probs /= np.sum(probs)
 
-            # Group Relative Reward: +1 for agents in gold cohort, -0.33 for distractor cohorts
-            rewards = np.array([1.0 if slots[ag] == gold_idx else -0.33 for ag in range(N)], dtype=np.float32)
+            rewards = np.array(
+                [1.0 if slots[ag] == gold_idx else -1.0 / max(1, K - 1) for ag in range(N)],
+                dtype=np.float32,
+            )
             adv = rewards - np.mean(rewards)
             if slots[int(np.argmax(probs))] == gold_idx:
                 correct += 1
 
-            # Policy gradient on w_score: sum_i probs_i * adv_i * (X_i - E[X])
             expected_x = np.sum(X_ag * probs[:, None], axis=0)
             for ag in range(N):
                 grad_score += probs[ag] * adv[ag] * (X_ag[ag] - expected_x)
 
-            # Align message projection toward gold post-query representation
-            mean_field = expected_x
-            target = X4[gold_idx]
-            msg_out = np.tanh(mean_field @ w_msg.T)
+            target = Xk[gold_idx]
+            msg_out = np.tanh(expected_x @ w_msg.T)
             err = target / (np.linalg.norm(target) + 1e-6) - msg_out
-            grad_msg += 0.05 * np.outer(err * (1.0 - msg_out**2), mean_field)
+            grad_msg += 0.05 * np.outer(err * (1.0 - msg_out**2), expected_x)
 
         if ep == 0:
-            acc_init = correct / len(cached)
+            acc_init = correct / max(1, len(cached))
 
-        w_score += lr * (grad_score / len(cached)) - 1e-4 * w_score
-        w_msg += lr * (grad_msg / len(cached)) - 1e-4 * w_msg
+        w_score += lr * (grad_score / max(1, len(cached))) - 1e-4 * w_score
+        w_msg += lr * (grad_msg / max(1, len(cached))) - 1e-4 * w_msg
 
-    acc_final = correct / len(cached)
+    acc_final = correct / max(1, len(cached))
     export_safetensors_numpy(
         {"w_score": w_score, "w_gate": w_gate, "w_msg": w_msg},
         Path(out_path),
     )
     dt = (time.perf_counter() - t0) * 1000
     print(
-        f"Trained RlConsensusMixer in {dt:.1f} ms across N={swarm_sizes} | "
+        f"Trained RlConsensusMixer on {len(cached)} episodes in {dt:.1f} ms across N={swarm_sizes} | "
         f"cohort top-1 acc: {acc_init*100:.1f}% -> {acc_final*100:.1f}% | saved -> {out_path}"
     )
 
@@ -251,7 +282,8 @@ def train_grpo_numpy(weights_path: str, out_path: str, epochs: int = 240, lr: fl
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True, help="Path to minidora model.safetensors")
+    ap.add_argument("--qa", default=None, help="Optional QA benchmark JSONL path")
     ap.add_argument("--out", default="rl_mixer.safetensors", help="Output RL mixer safetensors")
-    ap.add_argument("--epochs", type=int, default=240)
+    ap.add_argument("--epochs", type=int, default=260)
     args = ap.parse_args()
-    train_grpo_numpy(args.weights, args.out, epochs=args.epochs)
+    train_grpo_numpy(args.weights, args.out, qa_jsonl=args.qa, epochs=args.epochs)

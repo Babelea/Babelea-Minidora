@@ -1,4 +1,4 @@
-//! `babelea-minidora` (`v0.3.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! `babelea-minidora` (`v0.4.0`): Zero-dependency Rust Minidora-dedicated deterministic
 //! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
@@ -364,6 +364,7 @@ depth: surface
                     EntryType::Intention,
                 ),
             ],
+            settled_flags: vec![false, false],
             used_tokens: 80,
             selected_ids: vec!["c1".into(), "f1".into(), "i1".into()],
         };
@@ -445,5 +446,55 @@ depth: surface
             let p = super::engram::build_aligned_assistant_prompt(q);
             assert_eq!(p.len() % 3, 0);
         }
+    }
+
+    #[test]
+    fn test_hybrid_fusion_attribute_u4_gate_and_ingest_e2e() {
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
+        let cfg = SwarmConfig::default();
+
+        // Entity-shared missing-attribute U4 trap: shares "本番環境" & "東京リージョン",
+        // but asks for monthly cost (price/digit) absent from the pack.
+        let pack = "本番環境は東京リージョンで稼働している。";
+        let trap = exo.answer_raw_pack("本番環境の月額コストはいくらですか？", pack, "high", 100, &cfg);
+        assert!(trap.gated, "expected U4 abstention on missing price attribute, got: {}", trap.answer);
+
+        // E2E write-time ingest -> temporal supersession -> hybrid answer
+        let tmp = std::env::temp_dir().join(format!("babelea_hybrid_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let opts1 = super::neveremem::IngestOptions {
+            today_iso: "2026-12-10".into(),
+            ..Default::default()
+        };
+        super::neveremem::ingest_raw_text_to_repo(
+            &tmp,
+            "私は丁寧な日本語で話す。本番環境は大阪リージョンで稼働している。",
+            &opts1,
+        )
+        .unwrap();
+
+        let opts2 = super::neveremem::IngestOptions {
+            today_iso: "2026-12-14".into(),
+            ..Default::default()
+        };
+        let rep2 = super::neveremem::ingest_raw_text_to_repo(
+            &tmp,
+            "昨日、本番環境は東京リージョンへ移行した。",
+            &opts2,
+        )
+        .unwrap();
+        assert_eq!(rep2.superseded_ids.len(), 1);
+
+        let entries = super::neveremem::load_memory_repo(&tmp).unwrap();
+        let inj = inject_within_budget(&entries, "本番環境はどこですか？", 100, Some("2026-12-14"), None);
+        let ans = exo.answer_injection("本番環境はどこですか？", &inj, &cfg);
+        assert!(!ans.gated);
+        assert!(ans.answer.contains("東京リージョン"), "got: {}", ans.answer);
+        let past_inj = inject_within_budget(&entries, "以前の本番環境はどこでしたか？", 100, Some("2026-12-14"), None);
+        let past_ans = exo.answer_injection("以前の本番環境はどこでしたか？", &past_inj, &cfg);
+        assert!(past_ans.answer.contains("大阪リージョン"), "got past: {}", past_ans.answer);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

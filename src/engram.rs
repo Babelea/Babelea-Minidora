@@ -260,9 +260,15 @@ impl ByteEngramCursor {
         }
         self.active_cursor = next_cursor;
 
-        let recent_window = &gen_bytes[gen_bytes.len().saturating_sub(5)..];
-        let saw_period =
+        let recent_window = &gen_bytes[gen_bytes.len().saturating_sub(6)..];
+        let saw_jp_period =
             rgb == JP_PERIOD_RGB || recent_window.windows(3).any(|w| w == JP_PERIOD_RGB);
+        let saw_en_period = recent_window.windows(2).any(|w| {
+            w[0] == b'.' && (w[1] == b' ' || w[1] == b'\n' || w[1] >= 0x80)
+        }) || (gen_bytes.ends_with(b".")
+            && gen_bytes.len() >= 12
+            && self.active_cursor.is_none());
+        let saw_period = saw_jp_period || saw_en_period;
         if step >= 3 && saw_period {
             // Check whether any high-salience slot (`weight >= 0.18`) still has >40% unread pixels
             let any_major_unread = self.slots.iter().any(|s| {

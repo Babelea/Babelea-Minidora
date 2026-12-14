@@ -1,5 +1,5 @@
-//! `babelea-minidora` CLI (`v0.3.0`) — Minidora-dedicated deterministic Babelea Exoskeleton,
-//! Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`)
+//! `babelea-minidora` CLI (`v0.4.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! Write-Time Deterministic `ingest` Memory Distiller, & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`)
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4`).
 
 use babelea_minidora::babelea::{
@@ -11,8 +11,8 @@ use babelea_minidora::exoskeleton::{
     load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
 };
 use babelea_minidora::neveremem::{
-    apply_deterministic_decay, build_repository_index, inject_within_budget, load_memory_repo,
-    DEFAULT_NEVEREMEM_BUDGET,
+    apply_deterministic_decay, build_repository_index, ingest_raw_text_to_repo,
+    inject_within_budget, load_memory_repo, IngestOptions, DEFAULT_NEVEREMEM_BUDGET,
 };
 use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, E, HD, MF, NH, NL, RK, V};
 use babelea_minidora::safetensors::SafeTensors;
@@ -21,12 +21,14 @@ use babelea_minidora::swarm::{
 };
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecoderBackend {
+    Hybrid,
     Exoskeleton,
     Engram,
     Raw,
@@ -35,24 +37,24 @@ enum DecoderBackend {
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ingest   --memory <repo_dir> (--text <text> | --file <path> | --stdin) [--today YYYY-MM-DD] [--subject auto|self|counterpart|world] [--core] [--pin]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
-  babelea-minidora tune     --weights <model.safetensors> --qa <bench.jsonl> [--out tuning.json] [--agents N] [--rounds R] [--budget 100]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
+  babelea-minidora pipe     --weights <model.safetensors> [--queries <queries.jsonl>] [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>]
+  babelea-minidora tune     --weights <model.safetensors> --qa <bench.jsonl> [--out tuning.json] [--mixer <rl.safetensors>] [--agents N] [--rounds R] [--budget 100]
   babelea-minidora bench    [--agents 16,64,256] [--steps 32] [--weights <model.safetensors>] [--fanout F] [--rounds R] [--seed S]
   babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
   babelea-minidora inspect  --weights <model.safetensors>
 
-Exoskeleton, Engram & Swarm Options:
+Decoder & Swarm Options:
+  --decoder <MODE>          Grounded decoder: hybrid (default: Exoskeleton + Engram fusion), exoskeleton, engram, or raw
   --agents, -n <N>          Any positive integer agent count (or comma list for bench, e.g. 16,64,256)
   --fanout <F>              Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
   --mode, -m <SPEC>         Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8
   --queries <FILE>          Sidecar queries.jsonl / line file paired by ID or index during `pipe`
-  --decoder <MODE>          Grounded decoder backend: exoskeleton (default), engram, or raw
-  --copy-boost <F>          ByteEngramCursor copy boost (passing --copy-boost selects engram unless --decoder is set)
   --profile <FILE>          Load/override deterministic MinidoraTuningProfile JSON"
     );
 }
@@ -72,6 +74,13 @@ fn main() {
     let mut out_path: Option<PathBuf> = None;
     let mut memory_dir: Option<PathBuf> = None;
     let mut queries_file: Option<PathBuf> = None;
+    let mut input_file: Option<PathBuf> = None;
+    let mut ingest_text = String::new();
+    let mut ingest_stdin = false;
+    let mut ingest_subject: Option<String> = None;
+    let mut ingest_salience: Option<i32> = None;
+    let mut ingest_core = false;
+    let mut ingest_pin = false;
     let mut prompt = String::new();
     let mut query = String::new();
     let mut pack = String::new();
@@ -119,6 +128,34 @@ fn main() {
                 queries_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--text" | "-t" if i + 1 < args.len() => {
+                ingest_text = args[i + 1].clone();
+                i += 2;
+            }
+            "--file" | "-f" if i + 1 < args.len() => {
+                input_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--stdin" => {
+                ingest_stdin = true;
+                i += 1;
+            }
+            "--subject" if i + 1 < args.len() => {
+                ingest_subject = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--salience" if i + 1 < args.len() => {
+                ingest_salience = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--core" => {
+                ingest_core = true;
+                i += 1;
+            }
+            "--pin" => {
+                ingest_pin = true;
+                i += 1;
+            }
             "--prompt" | "-p" if i + 1 < args.len() => {
                 prompt = args[i + 1].clone();
                 i += 2;
@@ -142,12 +179,13 @@ fn main() {
             }
             "--decoder" if i + 1 < args.len() => {
                 explicit_decoder = match args[i + 1].as_str() {
+                    "hybrid" | "auto" => Some(DecoderBackend::Hybrid),
                     "exoskeleton" | "exo" | "lattice" => Some(DecoderBackend::Exoskeleton),
                     "engram" | "pointer" => Some(DecoderBackend::Engram),
                     "raw" => Some(DecoderBackend::Raw),
                     other => {
                         eprintln!(
-                            "error: unknown --decoder '{other}' (expected exoskeleton, engram, or raw)"
+                            "error: unknown --decoder '{other}' (expected hybrid, exoskeleton, engram, or raw)"
                         );
                         std::process::exit(1);
                     }
@@ -238,7 +276,7 @@ fn main() {
     let decoder = explicit_decoder.unwrap_or(if explicit_copy_boost {
         DecoderBackend::Engram
     } else {
-        DecoderBackend::Exoskeleton
+        DecoderBackend::Hybrid
     });
 
     if sub != "bench" {
@@ -265,7 +303,7 @@ fn main() {
         }
     }
 
-    let profile = if let Some(ref p) = profile_path {
+    let mut profile = if let Some(ref p) = profile_path {
         MinidoraTuningProfile::load_json(p).unwrap_or_else(|e| {
             eprintln!("failed to load tuning profile {}: {e}", p.display());
             std::process::exit(1);
@@ -273,8 +311,64 @@ fn main() {
     } else {
         MinidoraTuningProfile::default()
     };
+    if explicit_copy_boost {
+        profile.engram_copy_boost = copy_boost;
+    }
 
     match sub {
+        "ingest" | "remember" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required for ingest");
+                std::process::exit(1);
+            });
+            let mut raw_body = ingest_text;
+            if let Some(ref fpath) = input_file {
+                let fc = fs::read_to_string(fpath).unwrap_or_else(|e| {
+                    eprintln!("failed to read {}: {e}", fpath.display());
+                    std::process::exit(1);
+                });
+                if !raw_body.is_empty() {
+                    raw_body.push('\n');
+                }
+                raw_body.push_str(&fc);
+            }
+            if ingest_stdin || (raw_body.trim().is_empty() && input_file.is_none()) {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf).unwrap_or_else(|e| {
+                    eprintln!("failed to read stdin: {e}");
+                    std::process::exit(1);
+                });
+                if !raw_body.is_empty() {
+                    raw_body.push('\n');
+                }
+                raw_body.push_str(&buf);
+            }
+            if raw_body.trim().is_empty() {
+                eprintln!("error: provide --text <text>, --file <path>, or --stdin for ingest");
+                std::process::exit(1);
+            }
+            let opts = IngestOptions {
+                today_iso: today.unwrap_or_else(|| "2026-12-14".to_string()),
+                subject_override: ingest_subject,
+                salience_override: ingest_salience,
+                audience,
+                force_core: ingest_core,
+                pin: ingest_pin,
+            };
+            let rep = ingest_raw_text_to_repo(&dir, &raw_body, &opts).unwrap_or_else(|e| {
+                eprintln!("ingest error: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "ingested into {} (created={:?}, updated={:?}, superseded={:?}, total_active={})",
+                dir.display(),
+                rep.created_ids,
+                rep.updated_ids,
+                rep.superseded_ids,
+                rep.total_active
+            );
+            return;
+        }
         "index" => {
             let dir = memory_dir.unwrap_or_else(|| {
                 eprintln!("error: --memory <repo_dir> is required");
@@ -470,7 +564,8 @@ fn main() {
                 DecoderBackend::Raw => {
                     let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
                     let aligned_prompt = build_aligned_assistant_prompt(&query);
-                    let ans = engine.generate_with_non_shared_contexts(&slots, &aligned_prompt, &cfg);
+                    let ans =
+                        engine.generate_with_non_shared_contexts(&slots, &aligned_prompt, &cfg);
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     eprintln!(
                         "[raw-decode topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
@@ -513,12 +608,18 @@ fn main() {
                     );
                     println!("{ans}");
                 }
-                DecoderBackend::Exoskeleton => {
-                    let exo = MinidoraExoskeleton::new(&engine, profile);
+                DecoderBackend::Exoskeleton | DecoderBackend::Hybrid => {
+                    let is_hybrid = matches!(decoder, DecoderBackend::Hybrid);
+                    let exo = if is_hybrid {
+                        MinidoraExoskeleton::new_hybrid(&engine, profile)
+                    } else {
+                        MinidoraExoskeleton::new(&engine, profile)
+                    };
                     if show_injected {
                         let compiled = exo.compile_from_injection(&inj, &query);
                         eprintln!(
-                            "--- exoskeleton micro-slots ({}/{} tok, style={:?}, slow_dims={}) ---",
+                            "--- {} micro-slots ({}/{} tok, style={:?}, slow_dims={}) ---",
+                            if is_hybrid { "hybrid" } else { "exoskeleton" },
                             inj.used_tokens,
                             budget,
                             compiled.style,
@@ -536,8 +637,14 @@ fn main() {
                     let out = exo.answer_injection(&query, &inj, &cfg);
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     eprintln!(
-                        "[exoskeleton topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} res={:.3} gated={} load={load_ms:.1}ms exec={elapsed_ms:.1}ms]",
-                        out.used_tokens, budget, out.active_slots, out.top_resonance, out.gated
+                        "[{} topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} res={:.3} engram_win={} gated={} load={load_ms:.1}ms exec={elapsed_ms:.1}ms]",
+                        if is_hybrid { "hybrid" } else { "exoskeleton" },
+                        out.used_tokens,
+                        budget,
+                        out.active_slots,
+                        out.top_resonance,
+                        out.engram_selected,
+                        out.gated
                     );
                     println!("{}", out.answer);
                 }
@@ -568,9 +675,14 @@ fn main() {
                 DecoderBackend::Engram => answer_babelea_pack_with_boost(
                     &engine, &query, &pack, "high", budget, copy_boost, &cfg,
                 ),
-                _ => answer_babelea_pack_with_profile(
+                DecoderBackend::Exoskeleton => answer_babelea_pack_with_profile(
                     &engine, &query, &pack, "high", budget, &profile, &cfg,
                 ),
+                _ => {
+                    let exo = MinidoraExoskeleton::new_hybrid(&engine, profile);
+                    let r = exo.answer_raw_pack(&query, &pack, "high", budget, &cfg);
+                    (r.answer, r.gated, r.used_tokens)
+                }
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
@@ -592,7 +704,11 @@ fn main() {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
-            let exo = MinidoraExoskeleton::new(&engine, profile);
+            let exo = if matches!(decoder, DecoderBackend::Hybrid) {
+                MinidoraExoskeleton::new_hybrid(&engine, profile)
+            } else {
+                MinidoraExoskeleton::new(&engine, profile)
+            };
             for (line_idx, line_res) in stdin.lock().lines().enumerate() {
                 let Ok(line) = line_res else { break };
                 let trimmed = line.trim();

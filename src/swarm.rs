@@ -790,6 +790,23 @@ impl<'a> SwarmEngine<'a> {
         if copy_boost > 0.0 {
             if let Some(last_period) = text.rfind('。') {
                 text.truncate(last_period + '。'.len_utf8());
+            } else {
+                let bytes = text.as_bytes();
+                let mut last_en_dot = None;
+                for i in 0..bytes.len() {
+                    if bytes[i] == b'.' {
+                        let is_dec = i > 0
+                            && i + 1 < bytes.len()
+                            && bytes[i - 1].is_ascii_digit()
+                            && bytes[i + 1].is_ascii_digit();
+                        if !is_dec {
+                            last_en_dot = Some(i);
+                        }
+                    }
+                }
+                if let Some(dot_idx) = last_en_dot {
+                    text.truncate(dot_idx + 1);
+                }
             }
         }
         text

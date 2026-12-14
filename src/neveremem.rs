@@ -104,6 +104,8 @@ pub struct InjectionPack {
     /// Ordered unlabeled atomic sentences/bodies selected within the strict token budget.
     pub items: Vec<String>,
     pub typed_items: Vec<(String, EntryType)>,
+    /// True for each `items[i]` originating from a `Depth::Settled` (historical/superseded) entry.
+    pub settled_flags: Vec<bool>,
     /// Total estimated `o200k_base`-aligned tokens across `core_fused` + `items` (never exceeds `budget`).
     pub used_tokens: usize,
     /// Entry IDs that contributed to this injection.
@@ -521,6 +523,7 @@ pub fn inject_within_budget(
     let q_terms = tokenize_search(query);
     let mut items = Vec::new();
     let mut typed_items = Vec::new();
+    let mut settled_flags = Vec::new();
 
     for cand in ordered_candidates {
         if used_tokens >= budget {
@@ -547,6 +550,7 @@ pub fn inject_within_budget(
             used_tokens += cost;
             dedup_pool.push(sig);
             typed_items.push((sent.clone(), cand.etype));
+            settled_flags.push(cand.depth == Depth::Settled);
             items.push(sent);
             if !selected_ids.contains(&cand.id) {
                 selected_ids.push(cand.id.clone());
@@ -558,6 +562,7 @@ pub fn inject_within_budget(
         core_fused,
         items,
         typed_items,
+        settled_flags,
         used_tokens,
         selected_ids,
     }
@@ -620,10 +625,12 @@ pub fn compress_raw_pack_to_budget(
         items.push(sent);
     }
 
+    let settled_flags = vec![false; items.len()];
     InjectionPack {
         core_fused: String::new(),
         items,
         typed_items,
+        settled_flags,
         used_tokens,
         selected_ids: Vec::new(),
     }
@@ -1314,6 +1321,486 @@ pub fn days_to_iso(days: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+
+// ============================================================================
+// Deterministic Zero-LLM Write-Time Ingestion (`babelea-minidora ingest`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct IngestOptions {
+    pub today_iso: String,
+    pub subject_override: Option<String>,
+    pub salience_override: Option<i32>,
+    pub audience: Option<String>,
+    pub force_core: bool,
+    pub pin: bool,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            today_iso: "2026-12-14".to_string(),
+            subject_override: None,
+            salience_override: None,
+            audience: None,
+            force_core: false,
+            pin: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IngestReport {
+    pub created_ids: Vec<String>,
+    pub updated_ids: Vec<String>,
+    pub superseded_ids: Vec<String>,
+    pub total_active: usize,
+}
+
+/// Distills raw conversation turns or plain notes into canonical Neveremem Markdown entries
+/// (`<repo_dir>/entries/*.md`) with zero LLM calls:
+/// - Segments clauses & strips markdown bullets / speaker labels
+/// - Classifies `EntryType` (`fact | episode | intention`), `subject` (`self | counterpart | world`),
+///   `depth` (`core | surface`), `salience` (`1..=5`), and searchable `keywords`
+/// - Deduplicates confirmed memories in place (refreshing `updated` & resurfacing `settled`)
+/// - Supersedes older conflicting same-topic `surface` facts by sinking them to `settled`
+/// - Auto-links 1-hop `related` edges and rebuilds `INDEX.md` + `index.json`
+pub fn ingest_raw_text_to_repo(
+    repo_dir: &Path,
+    raw_text: &str,
+    opts: &IngestOptions,
+) -> Result<IngestReport, String> {
+    let entries_dir = repo_dir.join("entries");
+    fs::create_dir_all(&entries_dir)
+        .map_err(|e| format!("failed to create {}: {e}", entries_dir.display()))?;
+
+    let mut existing = load_memory_repo(repo_dir).unwrap_or_default();
+    let mut report = IngestReport::default();
+
+    let statements = extract_ingest_statements(raw_text);
+    for stmt in statements {
+        let etype = classify_ingest_type(&stmt);
+        let subject = match opts.subject_override.as_deref() {
+            Some(s) if !s.is_empty() && s != "auto" => s.to_string(),
+            _ => classify_ingest_subject(&stmt, etype).to_string(),
+        };
+        let depth = if opts.force_core || is_core_persona_statement(&stmt, &subject) {
+            Depth::Core
+        } else {
+            Depth::Surface
+        };
+        let salience = opts
+            .salience_override
+            .unwrap_or_else(|| score_ingest_salience(&stmt, etype, depth))
+            .clamp(1, 5);
+
+        let grounded_preview = if !opts.today_iso.is_empty() {
+            resolve_relative_date_additive(&stmt, &opts.today_iso)
+        } else {
+            stmt.clone()
+        };
+        let new_sig = DedupSignature::from_text(&grounded_preview);
+
+        // 1. Check near-duplicate confirmation (same digits & negation polarity)
+        let mut confirmed_idx = None;
+        for (idx, old) in existing.iter().enumerate() {
+            let old_sig = DedupSignature::from_text(&old.body);
+            if is_near_duplicate(&new_sig, std::slice::from_ref(&old_sig)) {
+                confirmed_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = confirmed_idx {
+            let old = &mut existing[idx];
+            old.updated = opts.today_iso.clone();
+            old.salience = old.salience.max(salience);
+            if old.depth == Depth::Settled && depth == Depth::Surface {
+                old.depth = Depth::Surface;
+            }
+            if opts.pin {
+                old.pin = true;
+            }
+            fs::write(&old.path, serialize_entry_markdown(old)).map_err(|e| e.to_string())?;
+            if !report.updated_ids.contains(&old.id) {
+                report.updated_ids.push(old.id.clone());
+            }
+            continue;
+        }
+
+        // 2. Build new deterministic entry ID and keywords
+        let keywords = extract_ingest_keywords(&stmt);
+        let new_id = generate_deterministic_entry_id(etype, &stmt, &existing);
+        let new_topic = extract_statement_topic_head(&stmt);
+
+        // 3. Check temporal supersession & 1-hop related graph links against existing entries
+        let mut related_ids: Vec<String> = Vec::new();
+        for old in &mut existing {
+            let mut linked = false;
+            if etype != EntryType::Intention
+                && old.etype != EntryType::Intention
+                && old.depth == Depth::Surface
+                && !old.locked
+                && !new_topic.is_empty()
+            {
+                let old_topic = extract_statement_topic_head(&old.body);
+                if old_topic == new_topic && is_superseding_conflict(&old.body, &grounded_preview) {
+                    old.depth = Depth::Settled;
+                    old.salience = (old.salience - 1).max(1);
+                    if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
+                        old.related.push(new_id.clone());
+                    }
+                    fs::write(&old.path, serialize_entry_markdown(old))
+                        .map_err(|e| e.to_string())?;
+                    if !report.superseded_ids.contains(&old.id) {
+                        report.superseded_ids.push(old.id.clone());
+                    }
+                    linked = true;
+                }
+            }
+
+            if !linked && shares_strong_keyword_bridge(&keywords, &old.keywords, &old.body) {
+                if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
+                    old.related.push(new_id.clone());
+                    let _ = fs::write(&old.path, serialize_entry_markdown(old));
+                }
+                linked = true;
+            }
+
+            if linked && !related_ids.contains(&old.id) && related_ids.len() < MAX_RELATED {
+                related_ids.push(old.id.clone());
+            }
+        }
+
+        let path = entries_dir.join(format!("{new_id}.md"));
+        let entry = MemoryEntry {
+            id: new_id.clone(),
+            path: path.clone(),
+            etype,
+            subject,
+            updated: opts.today_iso.clone(),
+            event_date: if has_relative_date_token(&stmt) || etype == EntryType::Episode {
+                opts.today_iso.clone()
+            } else {
+                String::new()
+            },
+            decayed: String::new(),
+            salience,
+            status: "active".to_string(),
+            related: related_ids,
+            parent: String::new(),
+            keywords,
+            audience: opts.audience.clone().unwrap_or_default(),
+            depth,
+            pin: opts.pin,
+            ttl_days: None,
+            locked: depth == Depth::Core,
+            body: grounded_preview,
+        };
+        fs::write(&path, serialize_entry_markdown(&entry)).map_err(|e| e.to_string())?;
+        report.created_ids.push(new_id);
+        existing.push(entry);
+    }
+
+    report.total_active = build_repository_index(repo_dir)?;
+    Ok(report)
+}
+
+fn extract_ingest_statements(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.replace("<|endoftext|>", "\n").lines() {
+        let mut t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t == "---" {
+            continue;
+        }
+        for pfx in ["- ", "* ", "・", "User:", "Assistant:", "ユーザー:", "アシスタント:"] {
+            if let Some(rest) = t.strip_prefix(pfx) {
+                t = rest.trim();
+            }
+        }
+        for tag in ["[CURRENT]", "[PAST]", "根拠:", "記憶:"] {
+            if let Some(rest) = t.strip_prefix(tag) {
+                t = rest.trim();
+            }
+        }
+        for sent in split_clean_sentences(t) {
+            let clean = sent.trim();
+            if clean.chars().count() < 4 || is_trivial_greeting(clean) {
+                continue;
+            }
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+fn is_trivial_greeting(s: &str) -> bool {
+    let core = s.trim_end_matches(|c| matches!(c, '。' | '！' | '!' | '.'));
+    matches!(
+        core,
+        "こんにちは" | "こんばんは" | "おはよう" | "ありがとう" | "ありがとうございます" | "了解" | "了解です"
+    )
+}
+
+fn classify_ingest_type(s: &str) -> EntryType {
+    let t = s.trim_end_matches('。').trim_end_matches('.').trim();
+    let low = t.to_ascii_lowercase();
+    if t.ends_with("つもりだ")
+        || t.ends_with("つもりです")
+        || t.ends_with("予定だ")
+        || t.ends_with("予定です")
+        || t.ends_with("よう気にかける")
+        || t.ends_with("ようにする")
+        || t.ends_with("ことにする")
+        || t.ends_with("しようと思う")
+        || low.contains("intend to ")
+        || low.contains("plan to ")
+    {
+        return EntryType::Intention;
+    }
+    if has_relative_date_token(t)
+        || t.ends_with("予約した")
+        || t.ends_with("移行した")
+        || t.ends_with("完了した")
+        || t.ends_with("直した")
+        || t.ends_with("変更した")
+        || t.ends_with("購入した")
+    {
+        return EntryType::Episode;
+    }
+    EntryType::Fact
+}
+
+fn classify_ingest_subject(s: &str, etype: EntryType) -> &'static str {
+    if etype == EntryType::Intention
+        || s.contains("私は")
+        || s.contains("僕は")
+        || s.contains("自分の")
+        || s.contains("口調で話")
+        || s.starts_with("I ")
+    {
+        "self"
+    } else if s.contains("相手")
+        || s.contains("ユーザー")
+        || s.contains("あなた")
+        || s.contains("顧客")
+        || s.to_ascii_lowercase().contains("user ")
+    {
+        "counterpart"
+    } else {
+        "world"
+    }
+}
+
+fn is_core_persona_statement(s: &str, subject: &str) -> bool {
+    subject == "self" && (s.contains("口調") || s.contains("話し方") || s.contains("日本語で話"))
+}
+
+fn score_ingest_salience(s: &str, etype: EntryType, depth: Depth) -> i32 {
+    let mut sc = 3;
+    if etype == EntryType::Intention || depth == Depth::Core || s.chars().any(|c| c.is_ascii_digit()) {
+        sc += 1;
+    }
+    if s.contains("本番")
+        || s.contains("上限")
+        || s.contains("禁止")
+        || s.contains("常備")
+        || s.contains("必須")
+        || s.contains("ではない")
+        || s.contains("第一候補")
+    {
+        sc += 1;
+    }
+    sc.clamp(1, 5)
+}
+
+fn has_relative_date_token(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    s.contains("昨日")
+        || s.contains("一昨日")
+        || s.contains("明日")
+        || s.contains("明後日")
+        || s.contains("今日")
+        || s.contains("本日")
+        || s.contains("先週")
+        || s.contains("来週")
+        || s.contains("日前")
+        || s.contains("日後")
+        || low.contains("yesterday")
+        || low.contains("tomorrow")
+        || low.contains("days ago")
+        || low.contains("last week")
+}
+
+fn extract_ingest_keywords(s: &str) -> Vec<String> {
+    let mut kws = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphanumeric() {
+            let st = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_'))
+            {
+                i += 1;
+            }
+            if i - st >= 2 {
+                let w: String = chars[st..i].iter().collect();
+                if !kws.contains(&w) {
+                    kws.push(w);
+                }
+            }
+        } else if is_kanji(chars[i]) {
+            let st = i;
+            while i < chars.len() && is_kanji(chars[i]) {
+                i += 1;
+            }
+            let w: String = chars[st..i].iter().collect();
+            if !matches!(w.as_str(), "私" | "相手" | "今日" | "昨日" | "明日") && !kws.contains(&w)
+            {
+                kws.push(w);
+            }
+        } else if is_katakana(chars[i]) {
+            let st = i;
+            while i < chars.len() && is_katakana(chars[i]) {
+                i += 1;
+            }
+            if i - st >= 2 {
+                let w: String = chars[st..i].iter().collect();
+                if !kws.contains(&w) {
+                    kws.push(w);
+                }
+            }
+        } else {
+            i += 1;
+        }
+        if kws.len() >= 6 {
+            break;
+        }
+    }
+    kws
+}
+
+fn extract_statement_topic_head(s: &str) -> String {
+    let mut clean = s.trim();
+    if let Some(b_idx) = clean.rfind(" [") {
+        if clean.ends_with(']') && clean.len() - b_idx <= 14 {
+            clean = clean[..b_idx].trim();
+        }
+    }
+    if let Some(idx) = clean.find('は') {
+        let before_wa = clean[..idx].trim();
+        let clause = before_wa
+            .rsplit(['、', '，', ','])
+            .next()
+            .unwrap_or(before_wa)
+            .trim();
+        let stripped = clause
+            .trim_start_matches("現在の")
+            .trim_start_matches("以前の")
+            .trim_start_matches("今の")
+            .trim_start_matches("現在")
+            .trim_start_matches("以前")
+            .trim_start_matches("旧")
+            .trim();
+        if stripped.chars().count() >= 2 && stripped.chars().count() <= 18 {
+            return stripped.to_string();
+        }
+    }
+    let low = clean.to_ascii_lowercase();
+    for sep in [" is ", " was ", " uses ", " used ", " runs ", " ran ", " migrated "] {
+        if let Some(idx) = low.find(sep) {
+            let before = low[..idx].trim();
+            let clause = before.rsplit(',').next().unwrap_or(before).trim();
+            let head = clause
+                .trim_start_matches("currently ")
+                .trim_start_matches("previously ")
+                .trim_start_matches("formerly ")
+                .trim_start_matches("now ")
+                .trim_start_matches("the ")
+                .trim();
+            if head.len() >= 3 && head.len() <= 32 {
+                return head.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_superseding_conflict(old_body: &str, new_body: &str) -> bool {
+    if old_body.trim() == new_body.trim() {
+        return false;
+    }
+    let old_sig = DedupSignature::from_text(old_body);
+    let new_sig = DedupSignature::from_text(new_body);
+    if !old_sig.digits.is_empty() && !new_sig.digits.is_empty() && old_sig.digits != new_sig.digits {
+        return true;
+    }
+    if old_sig.negations != new_sig.negations {
+        return true;
+    }
+    // Same domain suffix (e.g. both talk about `リージョン`, `曜日`, `ポート`, `hosted in`, `データベース`)
+    for domain in ["リージョン", "曜日", "ポート", "ホテル", "旅館", "hosted in", "database"] {
+        if old_body.to_ascii_lowercase().contains(domain)
+            && new_body.to_ascii_lowercase().contains(domain)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn shares_strong_keyword_bridge(
+    new_kws: &[String],
+    old_kws: &[String],
+    old_body: &str,
+) -> bool {
+    let mut hits = 0usize;
+    for kw in new_kws {
+        if old_kws.contains(kw) || old_body.contains(kw.as_str()) {
+            if kw.chars().count() >= 3 {
+                return true;
+            }
+            hits += 1;
+        }
+    }
+    hits >= 2
+}
+
+fn generate_deterministic_entry_id(
+    etype: EntryType,
+    stmt: &str,
+    existing: &[MemoryEntry],
+) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in stmt.as_bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let ascii_slug: String = stmt
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .take(2)
+        .map(|w| w.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("-");
+
+    let prefix = if ascii_slug.len() >= 3 {
+        ascii_slug
+    } else {
+        etype.as_str().to_string()
+    };
+
+    let mut candidate = format!("{prefix}-{:06x}", hash & 0x00ff_ffff);
+    let mut salt = 1u32;
+    while existing.iter().any(|e| e.id == candidate) {
+        candidate = format!("{prefix}-{:06x}", (hash.wrapping_add(salt)) & 0x00ff_ffff);
+        salt += 1;
+    }
+    candidate
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,5 +1857,68 @@ mod tests {
             resolve_relative_date_additive("Deploy in 2 days", "2026-12-14"),
             "Deploy in 2 days [2026-12-16]"
         );
+    }
+
+    #[test]
+    fn test_ingest_creates_classifies_supersedes_and_indexes() {
+        let tmp = std::env::temp_dir().join(format!("babelea_ingest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Day 1: ingest initial region fact + umbrella fact
+        let opts1 = IngestOptions {
+            today_iso: "2026-12-10".to_string(),
+            ..Default::default()
+        };
+        let rep1 = ingest_raw_text_to_repo(
+            &tmp,
+            "私は丁寧な日本語で話す。本番環境は大阪リージョンで稼働している。玄関の傘立てに折りたたみ傘を常備している。",
+            &opts1,
+        )
+        .unwrap();
+        assert_eq!(rep1.created_ids.len(), 3);
+
+        // Day 2: ingest superseding Tokyo migration + related rain intention
+        let opts2 = IngestOptions {
+            today_iso: "2026-12-14".to_string(),
+            ..Default::default()
+        };
+        let rep2 = ingest_raw_text_to_repo(
+            &tmp,
+            "昨日、本番環境は東京リージョンへ移行した。雨の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。",
+            &opts2,
+        )
+        .unwrap();
+        assert_eq!(rep2.created_ids.len(), 2);
+        assert_eq!(
+            rep2.superseded_ids.len(),
+            1,
+            "Osaka entry should be superseded to settled"
+        );
+
+        let entries = load_memory_repo(&tmp).unwrap();
+        assert_eq!(entries.len(), 5);
+        let osaka = entries
+            .iter()
+            .find(|e| e.body.contains("大阪リージョン"))
+            .unwrap();
+        assert_eq!(osaka.depth, Depth::Settled);
+
+        let tokyo = entries
+            .iter()
+            .find(|e| e.body.contains("東京リージョン"))
+            .unwrap();
+        assert_eq!(tokyo.depth, Depth::Surface);
+        assert!(tokyo.body.contains("[2026-12-13]"));
+
+        let intent = entries
+            .iter()
+            .find(|e| e.etype == EntryType::Intention)
+            .unwrap();
+        assert_eq!(intent.subject, "self");
+        assert!(!intent.related.is_empty(), "should auto-link umbrella fact");
+        assert!(tmp.join("INDEX.md").is_file());
+        assert!(tmp.join("index.json").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

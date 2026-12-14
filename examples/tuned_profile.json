@@ -1,0 +1,13 @@
+{
+  "max_slot_pixels": 18,
+  "slow_decay_thresh": 0.9500,
+  "lexical_weight": 0.5500,
+  "traj_cos_weight": 0.3000,
+  "slow_cos_weight": 0.1500,
+  "u4_gate_thresh": 0.3600,
+  "inter_cohort_temp": 7.5000,
+  "contrastive_lambda": 0.3500,
+  "anchor_cov_bonus": 1.4000,
+  "cohort_prior_bonus": 0.9000,
+  "engram_copy_boost": 11.0000
+}

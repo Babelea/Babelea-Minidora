@@ -1,10 +1,17 @@
-//! Minidora-dedicated deterministic Babelea Exoskeleton (`v0.3.0`).
+//! Minidora-dedicated deterministic Babelea Exoskeleton & Hybrid Engram Fusion (`v0.4.0`).
 //!
 //! Leaves `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 parameters) **100% frozen and
-//! untouched** (zero weight changes, zero external sidecar weights, zero external crates),
-//! wrapping its exact physical mechanics in a 5-layer deterministic shell.
+//! untouched** (zero weight changes, zero external crates), uniting:
+//! 1. **Layer 1 — RGB-3 Phase-Locked Micro-Slot Compiler**
+//! 2. **Layer 2 — Dual-Band State Resonance (`256d` + `25d` Slow Registers) & Attribute-Aware `U4` Gate**
+//! 3. **Layer 3 — Query-First State Fork & Cohort-Separated Arbitrary-$N$ Swarm**
+//! 4. **Layer 4 — Hybrid `Exoskeleton × Engram` Contrastive Lattice RGB Decoder**: Merges
+//!    `ByteEngramCursor`'s pointer-copied neural generation path directly into the Exoskeleton's
+//!    Null-contrastive Byte-RGB candidate lattice so frozen `minidora` selects the optimal answer.
+//! 5. **Layer 5 — Gradient-Free Auto-Tuner (`babelea-minidora tune`)**
 
 use crate::babelea::{is_gated_insufficient, DEFAULT_ABSTENTION_JA};
+use crate::engram::DEFAULT_COPY_BOOST;
 use crate::neveremem::{estimate_o200k_tokens, InjectionPack};
 use crate::pnrlm4::{pack_aligned_rgb3, pack_utf8_to_pixels, AgentState, E, NL};
 use crate::swarm::{
@@ -17,7 +24,7 @@ use std::path::Path;
 pub const DEFAULT_ABSTENTION_EN: &str =
     "Insufficient grounded evidence to answer this question.";
 
-/// Deterministic tuning parameters exclusively tailored to frozen `summerAIO/minidora`.
+/// Deterministic tuning parameters tailored to frozen `summerAIO/minidora`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MinidoraTuningProfile {
     pub max_slot_pixels: usize,
@@ -30,12 +37,13 @@ pub struct MinidoraTuningProfile {
     pub contrastive_lambda: f32,
     pub anchor_cov_bonus: f32,
     pub cohort_prior_bonus: f32,
+    pub engram_copy_boost: f32,
 }
 
 impl Default for MinidoraTuningProfile {
     fn default() -> Self {
         Self {
-            max_slot_pixels: 16,
+            max_slot_pixels: 18,
             slow_decay_thresh: 0.95,
             lexical_weight: 0.55,
             traj_cos_weight: 0.30,
@@ -43,8 +51,9 @@ impl Default for MinidoraTuningProfile {
             u4_gate_thresh: 0.36,
             inter_cohort_temp: 7.5,
             contrastive_lambda: 0.35,
-            anchor_cov_bonus: 1.35,
+            anchor_cov_bonus: 1.40,
             cohort_prior_bonus: 0.90,
+            engram_copy_boost: DEFAULT_COPY_BOOST,
         }
     }
 }
@@ -52,7 +61,7 @@ impl Default for MinidoraTuningProfile {
 impl MinidoraTuningProfile {
     pub fn to_json_pretty(&self) -> String {
         format!(
-            "{{\n  \"max_slot_pixels\": {},\n  \"slow_decay_thresh\": {:.4},\n  \"lexical_weight\": {:.4},\n  \"traj_cos_weight\": {:.4},\n  \"slow_cos_weight\": {:.4},\n  \"u4_gate_thresh\": {:.4},\n  \"inter_cohort_temp\": {:.4},\n  \"contrastive_lambda\": {:.4},\n  \"anchor_cov_bonus\": {:.4},\n  \"cohort_prior_bonus\": {:.4}\n}}\n",
+            "{{\n  \"max_slot_pixels\": {},\n  \"slow_decay_thresh\": {:.4},\n  \"lexical_weight\": {:.4},\n  \"traj_cos_weight\": {:.4},\n  \"slow_cos_weight\": {:.4},\n  \"u4_gate_thresh\": {:.4},\n  \"inter_cohort_temp\": {:.4},\n  \"contrastive_lambda\": {:.4},\n  \"anchor_cov_bonus\": {:.4},\n  \"cohort_prior_bonus\": {:.4},\n  \"engram_copy_boost\": {:.4}\n}}\n",
             self.max_slot_pixels,
             self.slow_decay_thresh,
             self.lexical_weight,
@@ -62,7 +71,8 @@ impl MinidoraTuningProfile {
             self.inter_cohort_temp,
             self.contrastive_lambda,
             self.anchor_cov_bonus,
-            self.cohort_prior_bonus
+            self.cohort_prior_bonus,
+            self.engram_copy_boost
         )
     }
 
@@ -125,6 +135,9 @@ impl MinidoraTuningProfile {
                 "cohort_prior_bonus" => {
                     p.cohort_prior_bonus = v.parse().map_err(|_| format!("bad {k}: {v}"))?;
                 }
+                "engram_copy_boost" => {
+                    p.engram_copy_boost = v.parse().map_err(|_| format!("bad {k}: {v}"))?;
+                }
                 _ => {}
             }
         }
@@ -173,11 +186,13 @@ pub struct ExoskeletonOutput {
     pub active_slots: usize,
     pub top_resonance: f32,
     pub winning_cohort: usize,
+    pub engram_selected: bool,
 }
 
 pub struct MinidoraExoskeleton<'a> {
     pub engine: &'a SwarmEngine<'a>,
     pub profile: MinidoraTuningProfile,
+    pub fuse_engram_candidate: bool,
     slow_coords: Vec<(usize, usize)>,
 }
 
@@ -187,8 +202,17 @@ impl<'a> MinidoraExoskeleton<'a> {
         Self {
             engine,
             profile,
+            fuse_engram_candidate: false,
             slow_coords,
         }
+    }
+
+    /// Creates a Hybrid `Exoskeleton × Engram` executor that injects `ByteEngramCursor`'s
+    /// free-form pointer-copied sequence directly into the Contrastive Byte-RGB Lattice.
+    pub fn new_hybrid(engine: &'a SwarmEngine<'a>, profile: MinidoraTuningProfile) -> Self {
+        let mut s = Self::new(engine, profile);
+        s.fuse_engram_candidate = true;
+        s
     }
 
     pub fn slow_channel_count(&self) -> usize {
@@ -221,6 +245,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 active_slots: 0,
                 top_resonance: 0.0,
                 winning_cohort: 0,
+                engram_selected: false,
             };
         }
         let compiled = self.compile_from_raw_pack(raw_pack, query, budget_tokens);
@@ -247,8 +272,9 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
         }
 
-        for item in &inj.items {
-            let role_hint = classify_slot_role(item, false);
+        for (idx, item) in inj.items.iter().enumerate() {
+            let is_settled = inj.settled_flags.get(idx).copied().unwrap_or(false);
+            let role_hint = classify_slot_role(item, is_settled);
             for sent in split_atomic_clauses(item, self.profile.max_slot_pixels * 3) {
                 let role = if is_intention_text(&sent) {
                     SlotRole::Intention
@@ -391,6 +417,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 active_slots: 0,
                 top_resonance: 0.0,
                 winning_cohort: 0,
+                engram_selected: false,
             };
         }
 
@@ -404,6 +431,7 @@ impl<'a> MinidoraExoskeleton<'a> {
 
         let mut any_anchor_hit = false;
         let mut has_current_competitor = false;
+        let mut has_past_competitor = false;
         for sl in &mut compiled.slots {
             let (lex, hit) = lexical_anchor_overlap(&q_units, query, &sl.text);
             sl.lexical_score = lex;
@@ -414,6 +442,9 @@ impl<'a> MinidoraExoskeleton<'a> {
             if sl.role == SlotRole::CurrentFact && hit {
                 has_current_competitor = true;
             }
+            if sl.role == SlotRole::PastFact && (hit || asks_past) {
+                has_past_competitor = true;
+            }
 
             let s_px = pack_aligned_rgb3(&sl.text);
             let s_sig = model.extract_dual_band_signature(&s_px, &self.slow_coords);
@@ -423,10 +454,10 @@ impl<'a> MinidoraExoskeleton<'a> {
 
         for sl in &mut compiled.slots {
             let temporal_adj = match (asks_past, sl.role) {
-                (false, SlotRole::PastFact) if has_current_competitor => -0.26,
+                (false, SlotRole::PastFact) if has_current_competitor => -0.32,
                 (false, SlotRole::CurrentFact) => 0.08,
-                (true, SlotRole::PastFact) => 0.24,
-                (true, SlotRole::CurrentFact) => -0.10,
+                (true, SlotRole::PastFact) => 0.30,
+                (true, SlotRole::CurrentFact) if has_past_competitor => -0.22,
                 (_, SlotRole::Intention) if !asks_action && has_current_competitor => -0.18,
                 _ => 0.0,
             };
@@ -454,11 +485,16 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
             if !bridge_terms.is_empty() && peak_hit_res > 0.30 {
                 for sl in &mut compiled.slots {
-                    if !sl.has_anchor_hit
+                    let needs_bridge = !sl.has_anchor_hit
+                        || (asks_action && sl.role == SlotRole::Intention && sl.resonance < peak_hit_res * 0.80);
+                    if needs_bridge
                         && (sl.role != SlotRole::Intention || asks_action)
-                        && bridge_terms.iter().any(|bt| sl.text.contains(bt.as_str()))
+                        && (sl.role != SlotRole::PastFact || asks_past)
+                        && bridge_terms
+                            .iter()
+                            .any(|bt| !q_units.contains(bt) && sl.text.contains(bt.as_str()))
                     {
-                        sl.resonance = sl.resonance.max(peak_hit_res * 0.90);
+                        sl.resonance = sl.resonance.max(peak_hit_res * 0.88);
                     }
                 }
             }
@@ -469,9 +505,11 @@ impl<'a> MinidoraExoskeleton<'a> {
             .sort_by(|a, b| b.resonance.total_cmp(&a.resonance));
 
         let top_res = compiled.slots[0].resonance;
-        if !any_anchor_hit
-            && (top_res < self.profile.u4_gate_thresh
-                || (strict_u4 && !q_units.is_empty() && compiled.slots[0].lexical_score < 0.08))
+        let attr_incompatible = violates_u4_interrogative_attribute(query, &compiled.slots);
+        if attr_incompatible
+            || (!any_anchor_hit
+                && (top_res < self.profile.u4_gate_thresh
+                    || (strict_u4 && !q_units.is_empty() && compiled.slots[0].lexical_score < 0.08)))
         {
             return ExoskeletonOutput {
                 answer: abstention_for_query(query).to_string(),
@@ -480,6 +518,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 active_slots: compiled.slots.len(),
                 top_resonance: top_res,
                 winning_cohort: 0,
+                engram_selected: false,
             };
         }
 
@@ -583,8 +622,13 @@ impl<'a> MinidoraExoskeleton<'a> {
         let mut max_logit = f32::NEG_INFINITY;
         for k in 0..active_k {
             let shift = l2_distance_256(&cohort_x[k], &null_x) / (E as f32).sqrt();
-            let rl_bonus = self.engine.rl_mixer.map(|rl| rl.score_state(&cohort_x[k]).clamp(-5.0, 5.0) * 0.25).unwrap_or(0.0);
-            let lg = self.profile.inter_cohort_temp * compiled.slots[k].resonance + 0.35 * shift + rl_bonus;
+            let rl_bonus = self
+                .engine
+                .rl_mixer
+                .map(|rl| rl.score_state(&cohort_x[k]).clamp(-5.0, 5.0) * 0.25)
+                .unwrap_or(0.0);
+            let lg =
+                self.profile.inter_cohort_temp * compiled.slots[k].resonance + 0.35 * shift + rl_bonus;
             if lg > max_logit {
                 max_logit = lg;
             }
@@ -612,13 +656,15 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
         }
 
-        let answer = self.decode_contrastive_lattice(
+        let (answer, engram_selected) = self.decode_contrastive_lattice(
             query,
             &compiled.slots[..active_k],
             compiled.style,
             asks_action,
+            asks_past,
             &fused_swarm_state,
             &null_state,
+            cfg,
         );
 
         ExoskeletonOutput {
@@ -628,27 +674,84 @@ impl<'a> MinidoraExoskeleton<'a> {
             active_slots: active_k,
             top_resonance: top_res,
             winning_cohort: 0,
+            engram_selected,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_contrastive_lattice(
         &self,
         query: &str,
         slots: &[MicroSlot],
         style: StyleRegister,
         asks_action: bool,
+        asks_past: bool,
         swarm_state: &AgentState,
         null_state: &AgentState,
-    ) -> String {
+        cfg: &SwarmConfig,
+    ) -> (String, bool) {
         let model = self.engine.model;
         let topic_pfx = extract_topic_prefix(query);
-        let candidates = build_candidate_lattice(query, &topic_pfx, slots, style, asks_action);
+        let mut candidates = build_candidate_lattice(query, &topic_pfx, slots, style, asks_action);
+
+        // Phase 3 Hybrid Fusion: Inject `ByteEngramCursor` pointer-copied path into the lattice!
+        if self.fuse_engram_candidate && self.profile.engram_copy_boost > 0.0 && !slots.is_empty() {
+            let top_res = slots[0].resonance;
+            let evidence_pairs: Vec<(String, bool)> = slots
+                .iter()
+                .filter(|s| {
+                    s.resonance >= top_res * 0.55
+                        && (asks_past || s.role != SlotRole::PastFact || slots.len() == 1)
+                })
+                .take(4)
+                .map(|s| (s.text.clone(), s.role != SlotRole::Intention))
+                .collect();
+
+            if evidence_pairs.iter().any(|(_, elig)| *elig) {
+                let mut eng_cfg = cfg.clone();
+                let target_px = (slots[0].text.len() / 3 + 3).clamp(10, 22);
+                eng_cfg.max_pixels = cfg.max_pixels.min(target_px).max(10);
+                let eng_out = self.engine.generate_grounded(
+                    "",
+                    &evidence_pairs,
+                    query,
+                    &eng_cfg,
+                    self.profile.engram_copy_boost,
+                );
+                let trimmed_eng = trim_grounded_engram_sentences(&eng_out, &evidence_pairs);
+                let cleaned = trimmed_eng.trim();
+                if is_usable_engram_candidate(cleaned) {
+                    let primary_anchors = extract_must_anchors(&slots[0].text, query);
+                    if !candidates.iter().any(|c| c.text == cleaned) {
+                        candidates.push(LatticeCandidate {
+                            text: cleaned.to_string(),
+                            must_anchors: primary_anchors.clone(),
+                            source_resonance: top_res,
+                            synthesis_bonus: 0.05,
+                            from_engram: true,
+                        });
+                    }
+                    if matches!(style, StyleRegister::PoliteJa) {
+                        let pol_eng = to_polite_japanese(cleaned);
+                        if !candidates.iter().any(|c| c.text == pol_eng) {
+                            candidates.push(LatticeCandidate {
+                                text: pol_eng,
+                                must_anchors: primary_anchors,
+                                source_resonance: top_res,
+                                synthesis_bonus: 0.08,
+                                from_engram: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         if candidates.is_empty() {
-            return slots[0].text.clone();
+            return (slots[0].text.clone(), false);
         }
         if candidates.len() == 1 {
-            return candidates[0].text.clone();
+            return (candidates[0].text.clone(), candidates[0].from_engram);
         }
 
         let cue = b"\n### \xe3\x82\xa2\xe3\x82\xb7\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xb3\xe3\x83\x88:\n";
@@ -662,9 +765,11 @@ impl<'a> MinidoraExoskeleton<'a> {
         let pre_null_x = model.encode_pixels_unscaled(&cue_px, &mut pre_null_st, 0.0, 1, 0);
         let pre_null_h = model.apply_final_norm(&pre_null_x);
 
+        let q_units = extract_content_units(query);
         let lam = self.profile.contrastive_lambda;
         let mut best_score = f32::NEG_INFINITY;
         let mut best_text = candidates[0].text.clone();
+        let mut best_engram = candidates[0].from_engram;
 
         let mut prev_pixels: Vec<[u8; 3]> = Vec::new();
         let mut prev_ckpts: Vec<(AgentState, [f32; E], AgentState, [f32; E], f32, usize)> =
@@ -740,9 +845,17 @@ impl<'a> MinidoraExoskeleton<'a> {
                     0.0
                 };
 
+            let (q_lex, _) = lexical_anchor_overlap(&q_units, query, &cand.text);
+            let topic_bonus = if !topic_pfx.is_empty() && cand.text.starts_with(&topic_pfx) {
+                0.28
+            } else {
+                0.0
+            };
             let total = mean_contrastive_ll
                 + self.profile.anchor_cov_bonus * must_cov
                 + self.profile.cohort_prior_bonus * cand.source_resonance
+                + 0.45 * q_lex
+                + topic_bonus
                 + cand.synthesis_bonus
                 + style_bonus
                 - rep_pen;
@@ -750,11 +863,160 @@ impl<'a> MinidoraExoskeleton<'a> {
             if total > best_score {
                 best_score = total;
                 best_text = cand.text.clone();
+                best_engram = cand.from_engram;
             }
         }
 
-        best_text
+        (best_text, best_engram)
     }
+}
+
+fn trim_grounded_engram_sentences(raw: &str, evidence_pairs: &[(String, bool)]) -> String {
+    let mut ev_blob = String::new();
+    for (txt, _) in evidence_pairs {
+        ev_blob.push_str(txt);
+        ev_blob.push('\n');
+    }
+    let ev_low = ev_blob.to_ascii_lowercase();
+    let mut kept = Vec::new();
+    for sent in split_atomic_clauses(raw.trim(), 256) {
+        let st = sent.trim();
+        if st.is_empty() {
+            continue;
+        }
+        if !st.ends_with(['。', '！', '？', '.', '!', '?']) {
+            break;
+        }
+        let units = extract_content_units(st);
+        if units.is_empty() {
+            break;
+        }
+        let hits = units
+            .iter()
+            .filter(|u| u.chars().count() >= 2 && (ev_blob.contains(u.as_str()) || ev_low.contains(u.as_str())))
+            .count();
+        let ratio = (hits as f32) / (units.len() as f32);
+        if ratio >= 0.65 {
+            kept.push(st.to_string());
+        } else {
+            break;
+        }
+    }
+    if contains_cjk_or_kana(raw) {
+        kept.join("")
+    } else {
+        kept.join(" ")
+    }
+}
+
+fn is_usable_engram_candidate(s: &str) -> bool {
+    if s.chars().count() < 4 || s.contains('\u{FFFD}') {
+        return false;
+    }
+    for bad in ["私はAI", "申し訳ありません", "このフレーズは", "そのような文"] {
+        if s.contains(bad) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Attribute-aware `U4` check: catches high-similarity entity traps where the subject matches
+/// (e.g. `"本番環境"`) but the specifically queried quantitative/temporal/contact attribute
+/// (`"月額コストはいくら"`, `"予約日はいつ"`, `"電話番号は何番"`, `"monthly cost"`) is absent.
+fn violates_u4_interrogative_attribute(query: &str, ranked_slots: &[MicroSlot]) -> bool {
+    let ql = query.to_ascii_lowercase();
+    let active: Vec<&str> = ranked_slots
+        .iter()
+        .take(3)
+        .filter(|s| s.has_anchor_hit || s.resonance >= 0.35)
+        .map(|s| s.text.as_str())
+        .collect();
+    if active.is_empty() {
+        return false;
+    }
+
+    // 1. Price / Cost / Fee queries require a currency, fee, or free-admission indicator
+    let asks_price = query.contains("いくら")
+        || query.contains("何円")
+        || query.contains("料金")
+        || query.contains("コスト")
+        || query.contains("費用")
+        || ql.contains("how much")
+        || ql.contains("monthly cost")
+        || ql.contains("price")
+        || ql.contains("admission fee");
+    if asks_price {
+        let has_money = active.iter().any(|s| {
+            let sl = s.to_ascii_lowercase();
+            s.contains('円')
+                || s.contains("ドル")
+                || s.contains("無料")
+                || s.contains("有料")
+                || s.contains("料金")
+                || s.contains("予算")
+                || s.contains("入館料")
+                || s.contains('$')
+                || sl.contains("dollar")
+                || sl.contains("usd")
+                || sl.contains("yen")
+                || sl.contains("cost")
+                || sl.contains("price")
+                || sl.contains("free")
+        });
+        if !has_money {
+            return true;
+        }
+    }
+
+    // 2. Date / Time / When / Expiration queries require a digit or temporal noun
+    let asks_time = query.contains("いつ")
+        || query.contains("何時")
+        || query.contains("何日")
+        || query.contains("何曜日")
+        || query.contains("有効期限")
+        || ql.starts_with("when ")
+        || ql.contains("what time")
+        || ql.contains("expiration date");
+    if asks_time {
+        let has_time = active.iter().any(|s| {
+            let sl = s.to_ascii_lowercase();
+            s.chars().any(|c| c.is_ascii_digit())
+                || s.contains("曜日")
+                || s.contains("昨日")
+                || s.contains("明日")
+                || s.contains("今日")
+                || s.contains("深夜")
+                || s.contains("午前")
+                || s.contains("午後")
+                || sl.contains("monday")
+                || sl.contains("tuesday")
+                || sl.contains("wednesday")
+                || sl.contains("thursday")
+                || sl.contains("friday")
+                || sl.contains("second")
+                || sl.contains("hour")
+                || sl.contains("day")
+        });
+        if !has_time {
+            return true;
+        }
+    }
+
+    // 3. Phone number / Contact ID queries require phone/tel or port/ID match
+    let asks_phone =
+        query.contains("電話番号") || ql.contains("phone number") || ql.contains("telephone");
+    if asks_phone {
+        let has_phone = active.iter().any(|s| {
+            let sl = s.to_ascii_lowercase();
+            s.contains("電話") || sl.contains("tel") || sl.contains("phone")
+        });
+        if !has_phone {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -763,6 +1025,7 @@ struct LatticeCandidate {
     must_anchors: Vec<String>,
     source_resonance: f32,
     synthesis_bonus: f32,
+    from_engram: bool,
 }
 
 fn build_candidate_lattice(
@@ -787,13 +1050,35 @@ fn build_candidate_lattice(
             must_anchors: anchors,
             source_resonance: res,
             synthesis_bonus: bonus,
+            from_engram: false,
         });
     };
 
     let top_res = slots.first().map(|s| s.resonance).unwrap_or(0.0);
+    let top_lex = slots
+        .iter()
+        .filter(|s| s.role != SlotRole::Intention)
+        .map(|s| s.lexical_score)
+        .fold(0.0f32, f32::max);
+    let asks_past = query_asks_past(query);
+    let lead_role = slots.first().map(|s| s.role);
     let top_facts: Vec<&MicroSlot> = slots
         .iter()
-        .filter(|s| s.role != SlotRole::Intention && s.resonance >= top_res * 0.65)
+        .filter(|s| {
+            if s.role == SlotRole::Intention || s.resonance < top_res * 0.65 {
+                return false;
+            }
+            if top_lex >= 0.35 && s.has_anchor_hit && s.lexical_score < top_lex * 0.55 {
+                return false;
+            }
+            if !asks_past && lead_role == Some(SlotRole::CurrentFact) && s.role == SlotRole::PastFact {
+                return false;
+            }
+            if asks_past && lead_role == Some(SlotRole::PastFact) && s.role == SlotRole::CurrentFact {
+                return false;
+            }
+            true
+        })
         .take(3)
         .collect();
     let top_intentions: Vec<&MicroSlot> = slots
@@ -827,7 +1112,7 @@ fn build_candidate_lattice(
                     }
                 }
             } else {
-                for sep in ["は", "が", "に", "で"] {
+                for sep in ["は", "が"] {
                     if let Some(k) = fact.text.find(sep) {
                         let tail = &fact.text[k + sep.len()..];
                         if tail.chars().count() >= 3 {
@@ -848,7 +1133,6 @@ fn build_candidate_lattice(
         }
     }
 
-    // Intention realization fires on action/decision queries (or when no CurrentFact exists)
     if asks_action || top_facts.is_empty() {
         for intent in &top_intentions {
             if let Some(action_core) = extract_intention_action(&intent.text) {
@@ -865,7 +1149,7 @@ fn build_candidate_lattice(
                     }
                     let stem = strip_terminal_period(&primary_fact.text);
                     let connector = if stem.ends_with("いる")
-                        || stem.ends_with("ある")
+                        || (stem.ends_with("ある") && !stem.ends_with("である"))
                         || stem.ends_with("ます")
                     {
                         format!("{stem}ので、{advice}")
@@ -971,10 +1255,25 @@ pub fn evaluate_profile_f1(
     budget_tokens: usize,
     cfg: &SwarmConfig,
 ) -> f32 {
+    evaluate_profile_f1_with_mode(engine, cases, profile, budget_tokens, true, cfg)
+}
+
+pub fn evaluate_profile_f1_with_mode(
+    engine: &SwarmEngine<'_>,
+    cases: &[QaBenchCase],
+    profile: &MinidoraTuningProfile,
+    budget_tokens: usize,
+    hybrid: bool,
+    cfg: &SwarmConfig,
+) -> f32 {
     if cases.is_empty() {
         return 0.0;
     }
-    let exo = MinidoraExoskeleton::new(engine, profile.clone());
+    let exo = if hybrid {
+        MinidoraExoskeleton::new_hybrid(engine, profile.clone())
+    } else {
+        MinidoraExoskeleton::new(engine, profile.clone())
+    };
     let mut sum = 0.0f32;
     for c in cases {
         let conf = if c.pack.trim().is_empty() {
@@ -1023,6 +1322,7 @@ pub fn tune_exoskeleton_profile(
             (6, 0.30 * scale),
             (7, 0.25 * scale),
             (8, 0.03 * scale),
+            (9, 2.50 * scale),
         ];
 
         let mut improved = false;
@@ -1063,6 +1363,7 @@ fn apply_param_step(p: &mut MinidoraTuningProfile, id: usize, step: f32) {
         6 => p.anchor_cov_bonus = (p.anchor_cov_bonus + step).clamp(0.0, 3.50),
         7 => p.cohort_prior_bonus = (p.cohort_prior_bonus + step).clamp(0.0, 2.50),
         8 => p.slow_decay_thresh = (p.slow_decay_thresh + step).clamp(0.75, 0.99),
+        9 => p.engram_copy_boost = (p.engram_copy_boost + step).clamp(0.0, 22.0),
         _ => {}
     }
 }
@@ -1116,6 +1417,9 @@ fn infer_query_style(query: &str) -> StyleRegister {
         || query.contains("ますか")
         || query.contains("でしょうか")
         || query.contains("ください")
+        || query.contains("でしたか")
+        || query.contains("ましたか")
+        || query.contains("いいですか")
     {
         StyleRegister::PoliteJa
     } else {
@@ -1154,8 +1458,11 @@ fn classify_slot_role(s: &str, explicit_past: bool) -> SlotRole {
     if is_intention_text(s) {
         return SlotRole::Intention;
     }
-    if (s.starts_with("旧") || s.starts_with("以前") || s.starts_with("かつて"))
-        && (s.contains("だった") || s.contains("でした"))
+    let sl = s.to_ascii_lowercase();
+    if ((s.starts_with("旧") || s.starts_with("以前") || s.starts_with("かつて"))
+        && (s.contains("だった") || s.contains("でした") || s.contains("していた")))
+        || sl.starts_with("previously ")
+        || sl.starts_with("formerly ")
     {
         return SlotRole::PastFact;
     }
@@ -1171,7 +1478,9 @@ fn query_asks_past(q: &str) -> bool {
         || (q.contains("前") && q.contains("どこでし"))
         || q.contains("だった")
         || q.contains("でしたか")
+        || q.contains("ましたか") && q.contains("以前")
         || ql.contains("previous")
+        || ql.contains("previously")
         || ql.contains("former")
         || ql.contains("used to")
         || ql.contains("originally")
@@ -1195,24 +1504,32 @@ fn query_asks_action(q: &str) -> bool {
 fn split_atomic_clauses(text: &str, max_bytes: usize) -> Vec<String> {
     let mut sents = Vec::new();
     let mut buf = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut idx = 0usize;
 
-    for ch in text.chars() {
+    while idx < chars.len() {
+        let ch = chars[idx];
         if ch == '\n' {
             let t = buf.trim();
             if !t.is_empty() {
                 sents.push(t.to_string());
             }
             buf.clear();
+            idx += 1;
             continue;
         }
         buf.push(ch);
-        if matches!(ch, '。' | '！' | '？') {
+        let is_en_end = ch == '.'
+            && (idx + 1 == chars.len() || chars[idx + 1].is_whitespace() || !chars[idx + 1].is_ascii())
+            && !(idx > 0 && chars[idx - 1].is_ascii_digit() && idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit());
+        if matches!(ch, '。' | '！' | '？') || is_en_end {
             let t = buf.trim();
             if !t.is_empty() {
                 sents.push(t.to_string());
             }
             buf.clear();
         }
+        idx += 1;
     }
     if !buf.trim().is_empty() {
         sents.push(buf.trim().to_string());
@@ -1227,8 +1544,8 @@ fn split_atomic_clauses(text: &str, max_bytes: usize) -> Vec<String> {
         }
         let subject_prefix = s
             .find('は')
-            .filter(|&idx| idx <= 24)
-            .map(|idx| &s[..idx + 'は'.len_utf8()])
+            .filter(|&i| i <= 24)
+            .map(|i| &s[..i + 'は'.len_utf8()])
             .unwrap_or("");
         let mut cur = String::new();
         for (pi, part) in s.split('、').enumerate() {
@@ -1273,6 +1590,7 @@ pub fn extract_content_units(text: &str) -> Vec<String> {
     const EN_STOP: &[&str] = &[
         "what", "where", "when", "who", "how", "why", "which", "is", "are", "was", "were",
         "the", "a", "an", "in", "on", "at", "to", "for", "of", "do", "does", "did", "can",
+        "now", "long", "much",
     ];
 
     let mut units = Vec::new();
@@ -1349,7 +1667,7 @@ fn lexical_anchor_overlap(q_units: &[String], raw_q: &str, slot_text: &str) -> (
 
     let q_chars: Vec<char> = raw_q
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '？' | '?' | '。' | '、'))
+        .filter(|c| !c.is_whitespace() && !matches!(c, '？' | '?' | '。' | '、' | '.'))
         .collect();
     let mut bg_hits = 0usize;
     let mut bg_total = 0usize;
@@ -1363,7 +1681,7 @@ fn lexical_anchor_overlap(q_units: &[String], raw_q: &str, slot_text: &str) -> (
                 continue;
             }
             bg_total += 1;
-            if slot_text.contains(&bg) {
+            if slot_text.contains(&bg) || sl_lower.contains(&bg.to_ascii_lowercase()) {
                 bg_hits += 1;
             }
         }
@@ -1380,8 +1698,8 @@ fn lexical_anchor_overlap(q_units: &[String], raw_q: &str, slot_text: &str) -> (
 
 pub fn extract_topic_prefix(query: &str) -> String {
     const Q_WORDS: &[&str] = &[
-        "どこ", "いくら", "いつ", "誰", "だれ", "何", "なに", "なん", "どう", "どの", "なぜ",
-        "どうして", "どちら",
+        "どこ", "いくら", "いくつ", "いつ", "誰", "だれ", "何", "なに", "なん", "どう", "どの",
+        "なぜ", "どうして", "どちら",
     ];
     let mut earliest_q = query.len();
     for &qw in Q_WORDS {
@@ -1398,7 +1716,7 @@ pub fn extract_topic_prefix(query: &str) -> String {
     for p in ["は", "が"] {
         if let Some(p_pos) = head.rfind(p) {
             let candidate = head[..p_pos + p.len()].trim();
-            if candidate.chars().count() >= 2 && candidate.chars().count() <= 18 {
+            if candidate.chars().count() >= 2 && candidate.chars().count() <= 22 {
                 return candidate.to_string();
             }
         }
@@ -1416,6 +1734,7 @@ fn extract_must_anchors(slot: &str, query: &str) -> Vec<String> {
 
     for neg in [
         "無料ではない",
+        "許可されていない",
         "ではない",
         "ありません",
         "ない",
@@ -1432,6 +1751,28 @@ fn extract_must_anchors(slot: &str, query: &str) -> Vec<String> {
     anchors
 }
 
+fn anchor_matches_candidate(anchor: &str, candidate: &str, cand_low: &str) -> bool {
+    if candidate.contains(anchor) || cand_low.contains(anchor) {
+        return true;
+    }
+    if let Some(stem) = anchor.strip_suffix("ではない") {
+        let pol = format!("{stem}ではありません");
+        if candidate.contains(&pol) {
+            return true;
+        }
+    }
+    if let Some(stem) = anchor.strip_suffix("ていない") {
+        let pol = format!("{stem}ていません");
+        if candidate.contains(&pol) {
+            return true;
+        }
+    }
+    if anchor == "ない" && (candidate.contains("ません") || candidate.contains("ありません")) {
+        return true;
+    }
+    false
+}
+
 fn anchor_coverage_ratio(anchors: &[String], candidate: &str) -> f32 {
     if anchors.is_empty() {
         return 1.0;
@@ -1439,13 +1780,13 @@ fn anchor_coverage_ratio(anchors: &[String], candidate: &str) -> f32 {
     let cand_low = candidate.to_ascii_lowercase();
     let hit = anchors
         .iter()
-        .filter(|a| candidate.contains(a.as_str()) || cand_low.contains(a.as_str()))
+        .filter(|a| anchor_matches_candidate(a.as_str(), candidate, &cand_low))
         .count();
     (hit as f32) / (anchors.len() as f32)
 }
 
 fn extract_intention_action(text: &str) -> Option<String> {
-    let mut s = text.trim().trim_end_matches('。').trim();
+    let mut owned = text.trim().trim_end_matches('。').trim().to_string();
     for suffix in [
         "よう気にかけるつもりだ",
         "ように気にかけるつもりだ",
@@ -1457,14 +1798,17 @@ fn extract_intention_action(text: &str) -> Option<String> {
         "予定だ",
         "ようにする",
     ] {
-        if let Some(stripped) = s.strip_suffix(suffix) {
-            s = stripped.trim();
-            if suffix == "を提案するつもりだ" {
-                return Some(format!("{s}を提案する"));
-            }
+        if let Some(stripped) = owned.strip_suffix(suffix) {
+            let base = stripped.trim();
+            owned = if suffix == "を提案するつもりだ" {
+                format!("{base}を提案する")
+            } else {
+                base.to_string()
+            };
             break;
         }
     }
+    let mut s = owned.as_str();
     for trigger in ["話題が出たら", "聞かれたら", "相談されたら"] {
         if let Some(idx) = s.find(trigger) {
             s = s[idx + trigger.len()..].trim_start_matches('、').trim();
@@ -1503,7 +1847,11 @@ fn strip_terminal_period(s: &str) -> &str {
 
 fn to_polite_japanese(s: &str) -> String {
     let core = s.trim().trim_end_matches('。');
-    if let Some(stem) = core.strip_suffix("ている") {
+    if let Some(stem) = core.strip_suffix("ていた") {
+        format!("{stem}ていました。")
+    } else if let Some(stem) = core.strip_suffix("ていない") {
+        format!("{stem}ていません。")
+    } else if let Some(stem) = core.strip_suffix("ている") {
         format!("{stem}ています。")
     } else if let Some(stem) = core.strip_suffix("でいる") {
         format!("{stem}でいます。")
