@@ -133,6 +133,10 @@ impl Pnrlm4Model {
         seed: u64,
         agent_id: usize,
     ) -> [f32; E] {
+        self.forward_hidden_unscaled(self.embed_pixel(rgb), state, noise, seed, agent_id)
+    }
+
+    fn embed_pixel(&self, rgb: [u8; 3]) -> [f32; E] {
         let mut x = [0.0f32; E];
         let r_off = (rgb[0] as usize) * E;
         let g_off = (rgb[1] as usize) * E;
@@ -140,17 +144,29 @@ impl Pnrlm4Model {
         for d in 0..E {
             x[d] = self.e0[r_off + d] + self.e1[g_off + d] + self.e2[b_off + d];
         }
-        self.forward_hidden_unscaled(x, state, noise, seed, agent_id)
+        x
     }
 
     /// Runs the 4 recurrent blocks starting from an embedding vector `x`.
     pub fn forward_hidden_unscaled(
+        &self,
+        x: [f32; E],
+        state: &mut AgentState,
+        noise: f32,
+        seed: u64,
+        agent_id: usize,
+    ) -> [f32; E] {
+        self.forward_hidden(x, state, noise, seed, agent_id, true)
+    }
+
+    fn forward_hidden(
         &self,
         mut x: [f32; E],
         state: &mut AgentState,
         noise: f32,
         seed: u64,
         agent_id: usize,
+        output: bool,
     ) -> [f32; E] {
         let mut normed = [0.0f32; E];
         let mut u = [0.0f32; E];
@@ -197,6 +213,11 @@ impl Pnrlm4Model {
                 }
             }
 
+            // Intermediate prefill pixels need the last block's state, not its output.
+            if l_idx == NL - 1 && !output {
+                break;
+            }
+
             matvec(&blk.wo, E, E, h, &mut wo_out);
             for d in 0..E {
                 x[d] += wo_out[d];
@@ -227,7 +248,14 @@ impl Pnrlm4Model {
         let mut last = [0.0f32; E];
         for (step, &px) in pixels.iter().enumerate() {
             let step_seed = seed.wrapping_add((step as u64) * 7919);
-            last = self.step_pixel_unscaled(px, state, noise, step_seed, agent_id);
+            last = self.forward_hidden(
+                self.embed_pixel(px),
+                state,
+                noise,
+                step_seed,
+                agent_id,
+                step + 1 == pixels.len(),
+            );
         }
         last
     }
@@ -306,24 +334,42 @@ pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
 #[inline]
 fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), rows * cols);
-    for (r, row) in w.chunks_exact(cols).enumerate() {
-        let mut acc = 0.0f32;
-        for c in 0..cols {
-            acc += row[c] * x[c];
-        }
-        out[r] = acc;
-    }
+    out[..rows].fill(0.0);
+    matvec_add(w, cols, x, &mut out[..rows]);
 }
 
 #[inline]
 fn matvec_bias(w: &[f32], rows: usize, cols: usize, x: &[f32], bias: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), rows * cols);
-    for (r, row) in w.chunks_exact(cols).enumerate() {
-        let mut acc = bias[r];
+    out[..rows].copy_from_slice(&bias[..rows]);
+    matvec_add(w, cols, x, &mut out[..rows]);
+}
+
+#[inline]
+fn matvec_add(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
+    let mut blocks = w.chunks_exact(4 * cols);
+    let mut outputs = out.chunks_exact_mut(4);
+    for (block, dst) in blocks.by_ref().zip(outputs.by_ref()) {
+        let rows: [&[f32]; 4] = std::array::from_fn(|r| &block[r * cols..(r + 1) * cols]);
+        let mut acc = [dst[0], dst[1], dst[2], dst[3]];
+        // Vectorize independent rows without changing any row's summation order.
+        for (c, &v) in x[..cols].iter().enumerate() {
+            for r in 0..4 {
+                acc[r] += rows[r][c] * v;
+            }
+        }
+        dst.copy_from_slice(&acc);
+    }
+    for (row, dst) in blocks
+        .remainder()
+        .chunks_exact(cols)
+        .zip(outputs.into_remainder())
+    {
+        let mut acc = *dst;
         for c in 0..cols {
             acc += row[c] * x[c];
         }
-        out[r] = acc;
+        *dst = acc;
     }
 }
 
@@ -425,4 +471,124 @@ pub fn sample_topk(logits: &[f32; V], rng: &mut XorShift64, temp: f32, topk: usi
         }
     }
     top[k - 1].0 as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matvec_matches_scalar_bits() {
+        let mut rng = XorShift64::new(429847);
+        for (rows, cols) in [(1, 7), (3, 9), (5, 11), (E, E), (2 * MF, E), (E, MF)] {
+            let w: Vec<f32> = (0..rows * cols)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let bias: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mut actual = vec![0.0; rows];
+            for biased in [false, true] {
+                if biased {
+                    matvec_bias(&w, rows, cols, &x, &bias, &mut actual);
+                } else {
+                    matvec(&w, rows, cols, &x, &mut actual);
+                }
+                for r in 0..rows {
+                    let mut expected = if biased { bias[r] } else { 0.0 };
+                    for c in 0..cols {
+                        expected += w[r * cols + c] * x[c];
+                    }
+                    assert_eq!(
+                        actual[r].to_bits(),
+                        expected.to_bits(),
+                        "{rows}x{cols} row {r}, bias={biased}"
+                    );
+                }
+            }
+        }
+
+        let w = [16_777_216.0, 1.0, -16_777_216.0, 1.0].repeat(5);
+        let mut actual = [0.0; 5];
+        matvec(&w, 5, 4, &[1.0; 4], &mut actual);
+        assert_eq!(actual.map(f32::to_bits), [1.0f32.to_bits(); 5]);
+        matvec_bias(&w, 5, 4, &[1.0; 4], &[1.0; 5], &mut actual);
+        assert_eq!(actual.map(f32::to_bits), [1.0f32.to_bits(); 5]);
+    }
+
+    fn test_model() -> Pnrlm4Model {
+        let mut rng = XorShift64::new(123);
+        let mut weights = |n| (0..n).map(|_| (rng.next_f32() - 0.5) * 0.1).collect();
+        Pnrlm4Model {
+            e0: weights(V * E),
+            e1: weights(V * E),
+            e2: weights(V * E),
+            blocks: std::array::from_fn(|_| Pnrlm4Block {
+                a: [0.5; E],
+                n1: [1.0; E],
+                n2: [1.0; E],
+                wi: weights(E * E),
+                wo: weights(E * E),
+                u_kern: weights(NH * RK * HD),
+                w_kern: weights(NH * RK * HD),
+                wgu: weights(2 * MF * E),
+                wd: weights(E * MF),
+            }),
+            nf: [1.0; E],
+            cr: weights(V * E),
+            cg: weights(V * E),
+            wr: weights(V * E),
+            br: [0.0; V],
+            wg: weights(V * E),
+            bg: [0.0; V],
+            wb: weights(V * E),
+            bb: [0.0; V],
+        }
+    }
+
+    #[test]
+    fn prefill_matches_individual_steps() {
+        let model = test_model();
+        let pixels = [[0, 255, 128], [12, 3, 9], [250, 42, 7], [8, 6, 5]];
+        for n in [0, 1, pixels.len()] {
+            for noise in [0.0, 0.035] {
+                let mut reference = AgentState {
+                    layers: [[0.125; E]; NL],
+                };
+                let mut state = reference.clone();
+                let mut expected = [0.0; E];
+                let seed = u64::MAX - 10;
+                for (step, &rgb) in pixels[..n].iter().enumerate() {
+                    expected = model.step_pixel_unscaled(
+                        rgb,
+                        &mut reference,
+                        noise,
+                        seed.wrapping_add(step as u64 * 7919),
+                        17,
+                    );
+                }
+                let actual =
+                    model.encode_pixels_unscaled(&pixels[..n], &mut state, noise, seed, 17);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                for (a, b) in state.layers.iter().zip(&reference.layers) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_pixel_budget_returns_empty() {
+        let model = test_model();
+        let engine = crate::swarm::SwarmEngine::new(&model, None);
+        let cfg = crate::swarm::SwarmConfig {
+            max_pixels: 0,
+            ..Default::default()
+        };
+        for prompt in ["", "a", "ab", "abc"] {
+            assert_eq!(
+                engine.generate_with_non_shared_contexts(&[], prompt, &cfg),
+                ""
+            );
+        }
+    }
 }

@@ -257,6 +257,7 @@ fn main() {
         eprintln!("invalid PNRLM4 weights: {e}");
         std::process::exit(1);
     });
+    drop(st);
 
     let rl_mixer = mixer_path.as_deref().map(|p: &Path| {
         let mst = SafeTensors::load(p).unwrap_or_else(|e| {
