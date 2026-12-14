@@ -1,6 +1,7 @@
-//! Native bridge to Babelea (`babelea pipe` JSONL stream, atomic fact slot splitter,
-//! and `U4` deterministic `[EVIDENCE: INSUFFICIENT]` gate compliance).
+//! Native bridge to Babelea (`babelea pipe` JSONL stream) routed through the
+//! Neveremem 100-token unlabeled compressor and `U4` `[EVIDENCE: INSUFFICIENT]` gate.
 
+use crate::neveremem::{compress_raw_pack_to_budget, DEFAULT_NEVEREMEM_BUDGET};
 use crate::swarm::{SwarmConfig, SwarmEngine};
 
 pub const INSUFFICIENT_MARKER: &str = "[EVIDENCE: INSUFFICIENT]";
@@ -16,39 +17,21 @@ pub struct BabeleaPipeRecord {
     pub tokens: usize,
 }
 
-/// Splits a Babelea serialized pack into up to `max_slots` (default 8) non-shared atomic fact
-/// strings so each `minidora` agent (or 8-agent cluster in `3/8/8`) holds an unsaturated 4 KB state.
+/// Distills a pack into up to `max_slots` (default 8) Neveremem-compliant unlabeled non-shared
+/// agent slots capped strictly at `budget_tokens` (default `100` tokens total across all 8 slots).
+pub fn split_pack_into_non_shared_slots_with_budget(
+    pack: &str,
+    query: &str,
+    max_slots: usize,
+    budget_tokens: usize,
+) -> (Vec<String>, usize) {
+    let inj = compress_raw_pack_to_budget(pack, query, budget_tokens);
+    let used = inj.used_tokens;
+    (inj.to_non_shared_swarm_slots(max_slots), used)
+}
+
 pub fn split_pack_into_non_shared_slots(pack: &str, max_slots: usize) -> Vec<String> {
-    let slots_target = max_slots.max(1);
-    let cleaned = pack.trim();
-    if cleaned.is_empty() {
-        return Vec::new();
-    }
-
-    let raw_items: Vec<&str> = cleaned
-        .split('\n')
-        .flat_map(|line| line.split(" | "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != INSUFFICIENT_MARKER)
-        .collect();
-
-    if raw_items.is_empty() {
-        return Vec::new();
-    }
-
-    let mut slots = vec![String::new(); slots_target.min(raw_items.len())];
-    for (idx, item) in raw_items.iter().enumerate() {
-        let bucket = idx % slots.len();
-        if !slots[bucket].is_empty() {
-            slots[bucket].push('\n');
-        }
-        slots[bucket].push_str("根拠: ");
-        slots[bucket].push_str(item);
-    }
-    for s in &mut slots {
-        s.push('\n');
-    }
-    slots
+    split_pack_into_non_shared_slots_with_budget(pack, "", max_slots, DEFAULT_NEVEREMEM_BUDGET).0
 }
 
 /// Checks Babelea's `U4` deterministic confidence gate before invoking neural generation.
@@ -57,7 +40,26 @@ pub fn is_gated_insufficient(pack: &str, confidence: &str) -> bool {
         || confidence.eq_ignore_ascii_case("insufficient")
 }
 
-/// Answers a query grounded on a Babelea pack using non-shared fact distribution across the Swarm.
+/// Answers a query grounded on a pack compressed through the Neveremem `<= budget_tokens` (100-token)
+/// unlabeled engine and distributed across non-shared Swarm slots.
+pub fn answer_babelea_pack_with_budget(
+    engine: &SwarmEngine<'_>,
+    query: &str,
+    pack: &str,
+    confidence: &str,
+    budget_tokens: usize,
+    cfg: &SwarmConfig,
+) -> (String, bool, usize) {
+    if is_gated_insufficient(pack, confidence) {
+        return (DEFAULT_ABSTENTION_JA.to_string(), true, 0);
+    }
+    let (slots, used_toks) =
+        split_pack_into_non_shared_slots_with_budget(pack, query, 8, budget_tokens);
+    let shared_prompt = format!("{query}  \n### アシスタント:\n");
+    let answer = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, cfg);
+    (answer, false, used_toks)
+}
+
 pub fn answer_babelea_pack(
     engine: &SwarmEngine<'_>,
     query: &str,
@@ -65,13 +67,15 @@ pub fn answer_babelea_pack(
     confidence: &str,
     cfg: &SwarmConfig,
 ) -> (String, bool) {
-    if is_gated_insufficient(pack, confidence) {
-        return (DEFAULT_ABSTENTION_JA.to_string(), true);
-    }
-    let slots = split_pack_into_non_shared_slots(pack, 8);
-    let shared_prompt = format!("{query}  \n### アシスタント:\n");
-    let answer = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, cfg);
-    (answer, false)
+    let (ans, gated, _) = answer_babelea_pack_with_budget(
+        engine,
+        query,
+        pack,
+        confidence,
+        DEFAULT_NEVEREMEM_BUDGET,
+        cfg,
+    );
+    (ans, gated)
 }
 
 /// Minimal zero-dependency parser for a single `babelea pipe` JSONL line.

@@ -1,41 +1,35 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.1）
+# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.2 — Neveremem 100-Token Engine）
 
 ## 1. 目的と全体構成
 
-**Babelea-Minidora** は、決定論的トークン空間知識レイヤ **Babelea**（ニューラル重みゼロ・`mmap` `.bpack`・劣モジュラ飽和予算パッキング・`[EVIDENCE: INSUFFICIENT]` 信頼度ゲート）の後段に直結する、**外部依存ゼロの純粋Rust製 アテンションフリー群知能（Swarm）Reader** である。
+**Babelea-Minidora** は、**Neveremem 構造記憶仕様（厳密100トークン予算・frontmatter完全剥離・意思 `intention` 状態管理）** を内蔵し、極小アテンションフリーモデル `summerAIO/minidora`（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160**）を重み共有Swarm（`single` / `3/8` / `3/8/8`）として駆動する、**外部依存クレート完全ゼロの純粋Rustエンジン**（MIT License）である。
 
-ベースモデルには `summerAIO/minidora`（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160**）を採用し、単一の3.42M重みをメモリ上で共有したまま以下の3スケールで駆動する。
-
-| モード | 個体数 | 実効パラメータ規模 | 物理重み (F32 / F16) | 内部状態メモリ | 構造 |
+| モード | 個体数 | 実効規模 | 物理重み (F32 / F16) | 内部状態メモリ | 1個体あたりの注入量（100トークン予算時） |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `single` | 1 | 3.42M | 13.05 MiB / 6.52 MiB | 4.0 KB | 単体 `PNRLM4ForByteRGB` |
-| `3/8` | 8 | 27.36M相当 | 13.05 MiB / 6.52 MiB | 32.0 KB | 非共有8事実スロット × 最終層隠れ状態 $H$ 相互通信 |
-| `3/8/8` | 64 | 218.88M相当 | 13.05 MiB / 6.52 MiB | 256.0 KB | 8事実クラスタ × 各8探索軌道の2階層フラクタル合意 |
+| `single` | 1 | 3.42M | 13.05 MiB / 6.52 MiB | 4.0 KB | 最大 100 tok |
+| `3/8` | 8 | 27.36M相当 | 13.05 MiB / 6.52 MiB | 32.0 KB | **平均 12.5 tok（約5〜8 RGBピクセル / 非共有スロット）** |
+| `3/8/8` | 64 | 218.88M相当 | 13.05 MiB / 6.52 MiB | 256.0 KB | **8事実クラスタ（各12.5 tok）× 各8探索ロールアウト** |
 
-## 2. なぜ Babelea × Minidora Swarm なのか
+## 2. Neveremem 100トークン仕様エンジンとSwarm非共有コンテキストの結合原理
 
-1. **非共有コンテキストによる4KB状態飽和の回避（潜在空間Map-Reduce）**:
-   500トークン分の検索結果チャンクを1本のプロンプトとして3.42M単体モデルに入力すると、4KBの固定長リカレント状態が上書き飽和して複数の事実が混線する。Babeleaが抽出した上位8件のアトミック事実（`[CURRENT]` / `[PAST]` 遷移チェーンや `.bsrc` 抜粋）を8個体（`3/8/8` では8クラスタ）へ **1個体1事実の非共有コンテキスト** として個別投入し、最終層隠れ状態 `x_last`（256次元）の相互通信のみで合意形成させることで、1個体あたりの記憶負荷を数十文字に抑えたまま多根拠統合を実現する。
-2. **Byte-RGB（3バイト1ピクセル）によるトークナイザ完全排除**:
-   UTF-8日本語文字がちょうど3バイトである特性を活かし、`(r, g, b)` 3バイト単位の入力と $r \to g \to b$ 条件付き自己回帰カスケードで文字化けを防止する。外部トークナイザ辞書が0バイトであるため、Babeleaと同じく単一Rustバイナリで完結する。
-3. **フラクタル2階層合意（`3/8/8`）**:
-   64個体をフラットに平均化すると過同期（Over-smoothing）が起きるが、`8個体 → 1クラスタ代表意思` を8組束ねて `8クラスタ代表 → 全体合意意思` を作る2段ツリー構造とすることで、同じ8入力の相互通信オペレータ（ゼロショット・コサイン中心性合意または学習済み `RlConsensusMixer`）を上下階層でそのまま再利用できる。
-4. **`U4` 決定論的信頼度ゲートの厳密遵守**:
-   `babelea pipe --gate` が `[EVIDENCE: INSUFFICIENT]` または `"confidence": "insufficient"` を返した場合、ニューラル推論をショートサーキットして決定論的に棄権応答を返し、根拠なしハルシネーションをゼロにする。
+1. **100トークン予算 × 8分割による状態上書きの完全排除**:
+   3.42Mのアテンションフリーモデル（内部状態 `4層 × 256次元 = 4 KB`）に長文コンテキストを単一ストリームで流すと古い状態が指数減衰で揮発する。Neverememエンジンで注入総量を **100トークン以下** に絞り、さらに8個体の非共有スロットへ1エントリ（1事実または1意思 `intention`）ずつ分配することで、1個体あたりの負荷を **約12.5トークン（UTF-8日本語で約10〜15文字＝3〜5ピクセル）** に極小化し、記憶飽和をゼロにする。
+2. **Frontmatter・ラベル完全剥離と3層注入**:
+   - **Core層（`depth: core`）**: 最大10件を区切りなしの1つの地の文に融合し、全個体の基底前提として配置。
+   - **Relevant層（`surface` > `settled`）**: BM25＋`keywords` 加点＋`related` 1ホップ伝播＋相対日付の絶対ISO付加（`[YYYY-MM-DD]`）により選出。重複排除時は数値不一致（`4` vs `8`）と否定不一致（`好き` vs `好きではない`）を保護する。
+   - **Always層（`pin: true` & active `intention`）**: 継続中の意思（`〜するつもりだ`）を状態としてそのままSwarm個体に持たせ、最終層隠れ状態 $H \in \mathbb{R}^{256}$ の相互通信に合流させる。
+3. **決定的減衰と索引生成（モデルの判断を挟まない保守）**:
+   - `episode`: 30日未更新で `salience - 1`（`0` で `archive/` 退避）。
+   - `fact`: 90日未更新で `salience - 1`（下限 `1`、削除しない）。
+   - `fact` / `episode`: 30日未更新で `surface -> settled` に自動沈降。
+   - `intention`: `done` / `dropped` および `ttl_days` 超過エントリは即 `archive/` へ移動。`locked: true` は不変。
 
-## 3. パイプライン接続仕様（`babelea pipe` 直結）
+## 3. CLI & パイプライン仕様
 
-```bash
-cat queries.jsonl \
-  | babelea pipe knowledge.bpack --budget 500 --top-k 8 --gate \
-  | babelea-minidora pipe --weights model.safetensors --mode 3/8
-```
-
-- **入力JSONL**（`babelea pipe` 出力互換）:
-  `{"id":"0","query":"...","pack":"[CURRENT] ...","tokens":128,"hits":5,"confidence":"high","coverage":0.92,"latency_us":210}`
-- **出力JSONL**:
-  `{"id":"0","mode":"3/8","gated":false,"answer":"...","pack_tokens":128,"hits":5,"reader_latency_us":45200}`
-
-## 4. RL合意ポリシー（`RlConsensusMixer`）拡張仕様
-
-`python/train_rl_mixer.py` により、`minidora` 本体（3.42M）を凍結したまま8入力の合意ゲート・サリエンス重み（`w_score`, `w_gate`, `w_msg`：計 131,328 パラメータ $\approx 0.13\text{M}$）のみを GRPO / MARL で学習し、`--mixer rl_mixer.safetensors` としてRustバイナリに読み込ませることができる。`3/8/8` モードでは同一の0.13MミキサーがTier 1（クラスタ内8個体）とTier 2（クラスタ間8代表）の双方に再帰適用される。
+- **Neveremem リポジトリ直接応答**:
+  `babelea-minidora ask --memory ./mem --weights model.safetensors --query "..." --budget 100 --mode 3/8`
+- **索引更新・決定的減衰**:
+  `babelea-minidora index --memory ./mem`
+  `babelea-minidora decay --memory ./mem --today 2026-12-14`
+- **Babelea `.bpack` JSONL パイプ直結（100トークン再圧縮＋`U4` 棄権ゲート）**:
+  `babelea pipe world.bpack --budget 100 --top-k 8 --gate | babelea-minidora pipe --weights model.safetensors --budget 100 --mode 3/8`

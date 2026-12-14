@@ -1,16 +1,20 @@
 # Babelea-Minidora
 
-**Zero-dependency Rust Swarm Reader (`single` / `3/8` / `3/8/8`)** pairing [**Babelea**](https://github.com/deshihito/Babelea)'s deterministic token-space fact packs with [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`PNRLM4ForByteRGB`, **3,420,160** shared parameters).
+**Zero-dependency Rust Swarm Reader (`single` / `3/8` / `3/8/8`)** with a built-in **Neveremem 100-token structural memory engine**, pairing deterministic fact/intention injection (`<= 100` tokens total, `~12.5` tokens per agent) with [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) (`PNRLM4ForByteRGB`, **3,420,160** shared parameters).
 
-## Highlights
+## Architecture Highlights
 
-- **Zero External Crate Dependencies**: 100% pure Rust 2021 `std` (`[dependencies]` is completely empty)—includes a native `F32`/`F16` `.safetensors` loader, 4-layer Byte-RGB low-rank nonlinear recurrent scan, Xorshift32 exploration noise matching the upstream CUDA kernel, and `std::thread::scope` multi-threaded Swarm execution.
-- **Non-Shared Context Swarm (`1` / `3/8` / `3/8/8`)**:
+- **Neveremem 100-Token Structural Memory Engine (`src/neveremem.rs`)**:
+  - Parses Markdown entries (`entries/<id>.md`) with frontmatter (`type: fact | episode | intention`, `depth: surface | settled | core`, `salience: 1..5`, `pin`, `ttl_days`, `locked`, `event_date`, `related`, `keywords`).
+  - **100% Frontmatter & Label Stripping**: Strips all frontmatter, headings, and `"記憶:"` / `"根拠:"` labels so injected text enters as seamless first-person ground knowledge.
+  - **Strict 100-Token Budget (`--budget 100`)**: Fuses `depth: core` entries into a single continuous premise, ranks `surface` ahead of `settled` via BM25 + 1-hop `related` expansion + additive relative-date grounding (`[YYYY-MM-DD]`), preserves conflicting numbers/negations during deduplication, and includes `pin: true` + active `intention` states—strictly within **100 tokens**.
+  - **Deterministic Lifecycle (`index` & `decay`)**: Generates `INDEX.md` (`<= 2,000` tokens) + `index.json`, and runs deterministic 30d/90d decay, `surface -> settled` sinking, and `archive/` migration.
+- **Why 100 Tokens × `3/8` (or `3/8/8`) Swarm Solves 3.42M State Saturation**:
+  - Distributing a 100-token Neveremem pack across **8 non-shared agent slots** means each `minidora` instance ingests only **~12–15 tokens (~5–8 Byte-RGB pixels)** into its `4 KB` recurrent state—eliminating recurrent state overwrite while combining all 8 facts + intentions via **final-layer hidden state (`256`-dim) mutual communication**.
   - `single`: 1 agent (`3.42M`, `4 KB` state)
-  - `3/8`: 8 agents (`27.36M` effective, `32 KB` state) — assigns up to 8 atomic facts from a Babelea pack into separate private agent states (preventing 4 KB recurrent state saturation) and reaches consensus purely via final-layer hidden state (`256`-dim) mutual communication.
-  - `3/8/8`: 64 agents (`218.88M` effective, `256 KB` state) — 2-tier fractal hierarchy (8 fact clusters × 8 stochastic rollout trajectories) reusing the exact 8-way consensus operator across both tiers.
-- **Direct `babelea pipe` & `U4` Gate Integration**: Consumes `babelea pipe` JSONL streams directly and short-circuits on `[EVIDENCE: INSUFFICIENT]` (`confidence == "insufficient"`).
-- **Pluggable RL Consensus Mixer**: Supports zero-shot cosine-centrality consensus out of the box, plus optional learned `RlConsensusMixer` weights (`--mixer rl_mixer.safetensors`, ~131K params) exported from `python/train_rl_mixer.py`.
+  - `3/8`: 8 agents (`27.36M` effective, `32 KB` state)
+  - `3/8/8`: 64 agents (`218.88M` effective, `256 KB` state, 2-tier 8×8 fractal consensus)
+- **Zero External Crate Dependencies**: 100% pure Rust 2021 `std` (`[dependencies]` is empty). Also streams directly from `babelea pipe` JSONL with `U4` (`[EVIDENCE: INSUFFICIENT]`) deterministic abstention.
 
 ## Quick Start
 
@@ -21,46 +25,55 @@ cargo test --release
 cargo build --release
 ```
 
-### 2. Download `summerAIO/minidora` Weights (`13.68 MB`)
+### 2. Download `summerAIO/minidora` (`13.68 MB`)
 
 ```bash
 curl -L -o model.safetensors https://huggingface.co/summerAIO/minidora/resolve/main/model.safetensors
-./target/release/babelea-minidora inspect --weights model.safetensors
 ```
 
-### 3. Standalone Swarm Generation (`single` / `3/8` / `3/8/8`)
+### 3. Neveremem 100-Token Memory + Swarm QA (`ask`, `inject`, `index`, `decay`)
 
-```bash
-./target/release/babelea-minidora generate \
-  --weights model.safetensors \
-  --prompt "雨が降ったらどうすればいいですか？" \
-  --mode 3/8
+Create `<memory-repo>/entries/*.md`:
 
-./target/release/babelea-minidora generate \
-  --weights model.safetensors \
-  --prompt "雨が降ったらどうすればいいですか？" \
-  --mode 3/8/8
+```markdown
+---
+id: server-region
+type: fact
+subject: world
+updated: 2026-12-14
+salience: 5
+status: active
+related: [deploy-plan]
+---
+
+本番環境は東京リージョンで稼働している。
 ```
 
-### 4. Grounded QA & Streaming with `babelea pipe`
+Run 100-token deterministic injection + `3/8` Swarm inference:
 
 ```bash
-./target/release/babelea-minidora answer \
+./target/release/babelea-minidora index --memory ./mem
+./target/release/babelea-minidora ask \
+  --memory ./mem \
   --weights model.safetensors \
+  --query "本番環境はどこで動いていますか？" \
+  --budget 100 \
   --mode 3/8 \
-  --query "現在の本番サーバーのリージョンはどこですか？" \
-  --pack "[CURRENT] 2026-12: 本番環境を東京リージョンへ移行完了 | [PAST] 旧環境は大阪リージョン"
-
-# Stream directly from Babelea U7 JSONL pipe:
-cat queries.jsonl \
-  | babelea pipe world.bpack --budget 500 --top-k 8 --gate \
-  | ./target/release/babelea-minidora pipe --weights model.safetensors --mode 3/8
+  --show-injected
 ```
 
-## Architecture Specification
+### 4. Streaming Pipe (`babelea pipe` -> 100-Token Compressor -> Swarm)
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the mathematical specification of `PNRLM4ForByteRGB`, Byte-RGB `(r -> g -> b)` sub-byte cascade, fractal `3/8/8` consensus, and GRPO/MARL mixer training.
+```bash
+cat queries.jsonl \
+  | babelea pipe world.bpack --budget 100 --top-k 8 --gate \
+  | ./target/release/babelea-minidora pipe --weights model.safetensors --budget 100 --mode 3/8
+```
+
+## Specification
+
+See [`docs/SPEC.md`](docs/SPEC.md) for the mathematical specification of the Neveremem 100-token engine, `PNRLM4ForByteRGB` Byte-RGB cascade, `3/8/8` fractal consensus, and GRPO `RlConsensusMixer` training.
 
 ## License
 
-MIT
+[MIT](LICENSE)

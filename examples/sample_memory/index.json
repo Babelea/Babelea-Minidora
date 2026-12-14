@@ -1,0 +1,5 @@
+[
+  {"id":"core-tone","type":"fact","subject":"self","salience":5,"depth":"core","status":"active","pin":false},
+  {"id":"rain-reminder","type":"intention","subject":"self","salience":4,"depth":"surface","status":"active","pin":false},
+  {"id":"rain-umbrella-spot","type":"fact","subject":"counterpart","salience":4,"depth":"surface","status":"active","pin":false}
+]

@@ -1,12 +1,22 @@
 //! `babelea-minidora` CLI.
 //!
 //! Subcommands:
-//! - `babelea-minidora inspect --weights <model.safetensors>`
-//! - `babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl_mixer.safetensors>]`
-//! - `babelea-minidora answer --weights <model.safetensors> --query <text> --pack <facts> [--mode 3/8|3/8/8] [--max-pixels N] [--mixer <rl_mixer.safetensors>]`
-//! - `babelea-minidora pipe --weights <model.safetensors> [--mode 3/8|3/8/8] [--max-pixels N] [--query <fallback_query>] [--mixer <rl_mixer.safetensors>]`
+//! - `babelea-minidora ask      --memory <dir> --weights <model.safetensors> --query <text> [--budget 100] [--mode single|3/8|3/8/8] [--today YYYY-MM-DD] [--show-injected]`
+//! - `babelea-minidora inject   --memory <dir> --query <text> [--budget 100] [--today YYYY-MM-DD]`
+//! - `babelea-minidora index    --memory <dir>`
+//! - `babelea-minidora decay    --memory <dir> --today <YYYY-MM-DD>`
+//! - `babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8]`
+//! - `babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <facts> [--budget 100] [--mode 3/8|3/8/8]`
+//! - `babelea-minidora pipe     --weights <model.safetensors> [--budget 100] [--mode 3/8|3/8/8]`
+//! - `babelea-minidora inspect  --weights <model.safetensors>`
 
-use babelea_minidora::babelea::{answer_babelea_pack, json_escape, parse_babelea_jsonl_line};
+use babelea_minidora::babelea::{
+    answer_babelea_pack_with_budget, json_escape, parse_babelea_jsonl_line,
+};
+use babelea_minidora::neveremem::{
+    apply_deterministic_decay, build_repository_index, inject_within_budget, load_memory_repo,
+    DEFAULT_NEVEREMEM_BUDGET,
+};
 use babelea_minidora::pnrlm4::Pnrlm4Model;
 use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::swarm::{RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmMode};
@@ -18,10 +28,14 @@ use std::time::Instant;
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora inspect  --weights <model.safetensors>
-  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8] [--max-pixels N] [--temp F] [--noise F] [--seed N] [--mixer <rl.safetensors>]
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <babelea_pack> [--mode 3/8|3/8/8] [--max-pixels N] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--mode 3/8|3/8/8] [--max-pixels N] [--mixer <rl.safetensors>]"
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--budget 100] [--mode single|3/8|3/8/8] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
+  babelea-minidora index    --memory <repo_dir>
+  babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
+  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--mode single|3/8|3/8/8] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--budget 100] [--mode 3/8|3/8/8] [--mixer <rl.safetensors>]
+  babelea-minidora pipe     --weights <model.safetensors> [--budget 100] [--mode 3/8|3/8/8] [--mixer <rl.safetensors>]
+  babelea-minidora inspect  --weights <model.safetensors>"
     );
 }
 
@@ -35,9 +49,14 @@ fn main() {
     let sub = args[0].as_str();
     let mut weights_path: Option<PathBuf> = None;
     let mut mixer_path: Option<PathBuf> = None;
+    let mut memory_dir: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut query = String::new();
     let mut pack = String::new();
+    let mut today: Option<String> = None;
+    let mut audience: Option<String> = None;
+    let mut budget: usize = DEFAULT_NEVEREMEM_BUDGET;
+    let mut show_injected = false;
     let mut cfg = SwarmConfig::default();
 
     let mut i = 1usize;
@@ -51,6 +70,10 @@ fn main() {
                 mixer_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--memory" | "-M" if i + 1 < args.len() => {
+                memory_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--prompt" | "-p" if i + 1 < args.len() => {
                 prompt = args[i + 1].clone();
                 i += 2;
@@ -62,6 +85,22 @@ fn main() {
             "--pack" if i + 1 < args.len() => {
                 pack = args[i + 1].clone();
                 i += 2;
+            }
+            "--budget" | "-b" if i + 1 < args.len() => {
+                budget = args[i + 1].parse().unwrap_or(DEFAULT_NEVEREMEM_BUDGET);
+                i += 2;
+            }
+            "--today" if i + 1 < args.len() => {
+                today = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--for" if i + 1 < args.len() => {
+                audience = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--show-injected" => {
+                show_injected = true;
+                i += 1;
             }
             "--mode" | "-m" if i + 1 < args.len() => {
                 cfg.mode = SwarmMode::parse(&args[i + 1]).unwrap_or_else(|e| {
@@ -100,6 +139,63 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    // Pure Neveremem commands that do not require neural weights
+    match sub {
+        "index" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required");
+                std::process::exit(1);
+            });
+            let count = build_repository_index(&dir).unwrap_or_else(|e| {
+                eprintln!("index error: {e}");
+                std::process::exit(1);
+            });
+            println!("indexed {count} active entries in {}", dir.display());
+            return;
+        }
+        "decay" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required");
+                std::process::exit(1);
+            });
+            let td = today.as_deref().unwrap_or_else(|| {
+                eprintln!("error: --today <YYYY-MM-DD> is required for decay");
+                std::process::exit(1);
+            });
+            let (updated, archived) = apply_deterministic_decay(&dir, td).unwrap_or_else(|e| {
+                eprintln!("decay error: {e}");
+                std::process::exit(1);
+            });
+            let _ = build_repository_index(&dir);
+            println!("decay complete (updated={updated}, archived={archived})");
+            return;
+        }
+        "inject" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required");
+                std::process::exit(1);
+            });
+            let entries = load_memory_repo(&dir).unwrap_or_else(|e| {
+                eprintln!("load error: {e}");
+                std::process::exit(1);
+            });
+            let inj = inject_within_budget(
+                &entries,
+                &query,
+                budget,
+                today.as_deref(),
+                audience.as_deref(),
+            );
+            eprintln!(
+                "[neveremem budget={}/{} entries={:?}]",
+                inj.used_tokens, budget, inj.selected_ids
+            );
+            println!("{}", inj.to_unlabeled_prose());
+            return;
+        }
+        _ => {}
     }
 
     let w_path = weights_path.unwrap_or_else(|| {
@@ -149,6 +245,54 @@ fn main() {
     let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
 
     match sub {
+        "ask" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required for ask");
+                std::process::exit(1);
+            });
+            if query.is_empty() {
+                eprintln!("error: --query <text> is required for ask");
+                std::process::exit(1);
+            }
+            let t0 = Instant::now();
+            let entries = load_memory_repo(&dir).unwrap_or_else(|e| {
+                eprintln!("load error: {e}");
+                std::process::exit(1);
+            });
+            let inj = inject_within_budget(
+                &entries,
+                &query,
+                budget,
+                today.as_deref(),
+                audience.as_deref(),
+            );
+            let slots = inj.to_non_shared_swarm_slots(8);
+            if show_injected {
+                eprintln!(
+                    "--- injected ({}/{} tok, {} non-shared slots) ---",
+                    inj.used_tokens,
+                    budget,
+                    slots.len()
+                );
+                for (si, sl) in slots.iter().enumerate() {
+                    eprintln!("  [slot {si}] {}", sl.trim().replace('\n', " / "));
+                }
+            }
+            let shared_prompt = format!("{query}  \n### アシスタント:\n");
+            let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[mode={} agents={} mem_tok={}/{} slots={} load={:.1}ms gen={:.1}ms]",
+                cfg.mode.as_str(),
+                cfg.mode.num_agents(),
+                inj.used_tokens,
+                budget,
+                slots.len(),
+                load_ms,
+                elapsed_ms
+            );
+            println!("{ans}");
+        }
         "generate" => {
             if prompt.is_empty() {
                 eprintln!("error: --prompt <text> is required for generate");
@@ -173,12 +317,15 @@ fn main() {
                 std::process::exit(1);
             }
             let t0 = Instant::now();
-            let (ans, gated) = answer_babelea_pack(&engine, &query, &pack, "high", &cfg);
+            let (ans, gated, used_toks) =
+                answer_babelea_pack_with_budget(&engine, &query, &pack, "high", budget, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[mode={} agents={} gated={} gen={:.1}ms]",
+                "[mode={} agents={} budget_tok={}/{} gated={} gen={:.1}ms]",
                 cfg.mode.as_str(),
                 cfg.mode.num_agents(),
+                used_toks,
+                budget,
                 gated,
                 elapsed_ms
             );
@@ -203,17 +350,24 @@ fn main() {
                     query.as_str()
                 };
                 let t0 = Instant::now();
-                let (ans, gated) =
-                    answer_babelea_pack(&engine, q, &rec.pack, &rec.confidence, &cfg);
+                let (ans, gated, used_toks) = answer_babelea_pack_with_budget(
+                    &engine,
+                    q,
+                    &rec.pack,
+                    &rec.confidence,
+                    budget,
+                    &cfg,
+                );
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
-                    "{{\"id\":{},\"mode\":{},\"gated\":{},\"answer\":{},\"pack_tokens\":{},\"hits\":{},\"reader_latency_us\":{}}}",
+                    "{{\"id\":{},\"mode\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
                     json_escape(&rec.id),
                     json_escape(cfg.mode.as_str()),
                     gated,
                     json_escape(&ans),
-                    rec.tokens,
+                    used_toks,
+                    budget,
                     rec.hits,
                     reader_us
                 );
