@@ -8,7 +8,7 @@ use babelea_minidora::neveremem::{
     apply_deterministic_decay, build_repository_index, inject_within_budget, load_memory_repo,
     DEFAULT_NEVEREMEM_BUDGET,
 };
-use babelea_minidora::pnrlm4::Pnrlm4Model;
+use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, E, MF, NH, NL, RK, HD, V};
 use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
@@ -28,6 +28,7 @@ fn print_usage() {
   babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
   babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
   babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
+  babelea-minidora bench    [--agents 16,64,256] [--steps 32] [--weights <model.safetensors>] [--fanout F] [--rounds R] [--seed S]
   babelea-minidora inspect  --weights <model.safetensors>
 
 Swarm Topology Options:
@@ -55,8 +56,9 @@ fn main() {
     let mut audience: Option<String> = None;
     let mut budget: usize = DEFAULT_NEVEREMEM_BUDGET;
     let mut show_injected = false;
-    let mut explicit_agents: Option<usize> = None;
+    let mut explicit_agents_raw: Option<String> = None;
     let mut explicit_fanout: Option<usize> = None;
+    let mut bench_steps: usize = 32;
     let mut cfg = SwarmConfig::default();
 
     let mut i = 1usize;
@@ -103,15 +105,19 @@ fn main() {
                 i += 1;
             }
             "--agents" | "-n" if i + 1 < args.len() => {
-                let n: usize = args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("error: --agents requires an integer >= 1");
+                explicit_agents_raw = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--steps" if i + 1 < args.len() => {
+                let s: usize = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --steps requires an integer >= 1");
                     std::process::exit(1);
                 });
-                if n == 0 {
-                    eprintln!("error: --agents must be >= 1");
+                if s == 0 {
+                    eprintln!("error: --steps must be >= 1");
                     std::process::exit(1);
                 }
-                explicit_agents = Some(n);
+                bench_steps = s;
                 i += 2;
             }
             "--fanout" if i + 1 < args.len() => {
@@ -161,12 +167,22 @@ fn main() {
         }
     }
 
-    if let Some(n) = explicit_agents {
-        let fanout = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
-        cfg.topology = SwarmTopology::with_agents_and_fanout(n, fanout).unwrap();
-    } else if let Some(f) = explicit_fanout {
-        let current_n = cfg.topology.num_agents();
-        cfg.topology = SwarmTopology::with_agents_and_fanout(current_n, f).unwrap();
+    if sub != "bench" {
+        if let Some(ref raw) = explicit_agents_raw {
+            let n: usize = raw.parse().unwrap_or_else(|_| {
+                eprintln!("error: --agents requires an integer >= 1");
+                std::process::exit(1);
+            });
+            if n == 0 {
+                eprintln!("error: --agents must be >= 1");
+                std::process::exit(1);
+            }
+            let fanout = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
+            cfg.topology = SwarmTopology::with_agents_and_fanout(n, fanout).unwrap();
+        } else if let Some(f) = explicit_fanout {
+            let current_n = cfg.topology.num_agents();
+            cfg.topology = SwarmTopology::with_agents_and_fanout(current_n, f).unwrap();
+        }
     }
 
     match sub {
@@ -220,6 +236,56 @@ fn main() {
                 inj.used_tokens, budget, inj.selected_ids
             );
             println!("{}", inj.to_unlabeled_prose());
+            return;
+        }
+        "bench" => {
+            let agent_counts = parse_agent_list(
+                explicit_agents_raw.as_deref().unwrap_or("16,64,256"),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let (model, weight_src) = match weights_path.as_deref() {
+                Some(p) => {
+                    let st = SafeTensors::load(p).unwrap_or_else(|e| {
+                        eprintln!("failed to load safetensors: {e}");
+                        std::process::exit(1);
+                    });
+                    let m = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
+                        eprintln!("invalid PNRLM4 weights: {e}");
+                        std::process::exit(1);
+                    });
+                    (m, p.display().to_string())
+                }
+                None => (dummy_pnrlm4_model(), "in-memory-dummy".to_string()),
+            };
+            let engine = SwarmEngine::new(&model, None);
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let fanout = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
+            cfg.max_pixels = bench_steps;
+
+            println!("babelea-minidora bench (weights={weight_src}, threads={threads}, steps={bench_steps}, fanout={fanout})");
+            println!(
+                "{:>8} {:>8} {:>8} {:>12} {:>10} {:>12}",
+                "agents", "threads", "steps", "total_ms", "ms/step", "pixels/sec"
+            );
+            for n in agent_counts {
+                let mut run_cfg = cfg.clone();
+                run_cfg.topology = SwarmTopology::with_agents_and_fanout(n, fanout).unwrap();
+                let t0 = Instant::now();
+                let _ = engine.generate_with_non_shared_contexts(&[], "bench", &run_cfg);
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let total_ms = elapsed_s * 1000.0;
+                let ms_per_step = total_ms / (bench_steps as f64);
+                let pixels_per_sec = ((n * bench_steps) as f64) / elapsed_s.max(1e-9);
+                println!(
+                    "{:>8} {:>8} {:>8} {:>12.2} {:>10.2} {:>12.1}",
+                    n, threads, bench_steps, total_ms, ms_per_step, pixels_per_sec
+                );
+            }
             return;
         }
         _ => {}
@@ -398,5 +464,93 @@ fn main() {
             print_usage();
             std::process::exit(1);
         }
+    }
+}
+
+fn parse_agent_list(raw: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let n: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid agent count '{trimmed}' in --agents"))?;
+        if n == 0 {
+            return Err("agent count must be >= 1".to_string());
+        }
+        out.push(n);
+    }
+    if out.is_empty() {
+        return Err("--agents requires at least one integer >= 1".to_string());
+    }
+    Ok(out)
+}
+
+fn dummy_pnrlm4_model() -> Pnrlm4Model {
+    let mut blocks = Vec::with_capacity(NL);
+    for l in 0..NL {
+        let sign = if l % 2 == 0 { 1.0 } else { -1.0 };
+        blocks.push(Pnrlm4Block {
+            a: [0.5; E],
+            n1: [1.0; E],
+            n2: [1.0; E],
+            wi: vec![0.01 * sign; E * E],
+            wo: vec![0.01 * sign; E * E],
+            u_kern: vec![0.05; NH * RK * HD],
+            w_kern: vec![0.05; NH * RK * HD],
+            wgu: vec![0.01; 2 * MF * E],
+            wd: vec![0.01; E * MF],
+        });
+    }
+    let blocks: [Pnrlm4Block; NL] = blocks.try_into().expect("NL blocks");
+    let mut br = [0.0f32; V];
+    let mut bg = [0.0f32; V];
+    let mut bb = [0.0f32; V];
+    // Bias toward printable ASCII bytes so dummy generation doesn't hit EOT (0) immediately.
+    br[b'a' as usize] = 4.0;
+    bg[b'b' as usize] = 4.0;
+    bb[b'c' as usize] = 4.0;
+
+    Pnrlm4Model {
+        e0: vec![0.01; V * E],
+        e1: vec![0.01; V * E],
+        e2: vec![0.01; V * E],
+        blocks,
+        nf: [1.0; E],
+        cr: vec![0.01; V * E],
+        cg: vec![0.01; V * E],
+        wr: vec![0.01; V * E],
+        br,
+        wg: vec![0.01; V * E],
+        bg,
+        wb: vec![0.01; V * E],
+        bb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_agent_list() {
+        assert_eq!(parse_agent_list("16,64,256").unwrap(), vec![16, 64, 256]);
+        assert_eq!(parse_agent_list(" 8 ").unwrap(), vec![8]);
+        assert!(parse_agent_list("0").is_err());
+        assert!(parse_agent_list("").is_err());
+        assert!(parse_agent_list("abc").is_err());
+    }
+
+    #[test]
+    fn test_bench_dummy_model_smoke() {
+        let model = dummy_pnrlm4_model();
+        let engine = SwarmEngine::new(&model, None);
+        let mut cfg = SwarmConfig::default();
+        cfg.topology = SwarmTopology::with_agents_and_fanout(4, DEFAULT_TREE_FANOUT).unwrap();
+        cfg.max_pixels = 4;
+        let out = engine.generate_with_non_shared_contexts(&[], "bench", &cfg);
+        assert!(!out.is_empty());
     }
 }
