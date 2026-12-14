@@ -1,12 +1,12 @@
 [package]
 name = "babelea-minidora"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency Rust Arbitrary-N Swarm Reader (N = 1..inf) with built-in Neveremem 100-token structural memory engine for summerAIO/minidora (PNRLM4)."
+description = "Zero-dependency Rust Minidora-dedicated deterministic exoskeleton & Arbitrary-N Swarm Reader (N = 1..inf) with Neveremem 100-token structural memory for frozen summerAIO/minidora (PNRLM4)."
 
 [dependencies]
-# Zero external crate dependencies (100% Rust std, O(N) consensus + balanced tree reduction + std::thread::scope).
+# Zero external crate dependencies (100% Rust std).
 
 [profile.release]
 opt-level = 3

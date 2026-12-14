@@ -35,6 +35,15 @@ impl AgentState {
     }
 }
 
+/// Dual-band signature extracted from a frozen `Pnrlm4Model` pass without modifying weights.
+#[derive(Clone, Debug)]
+pub struct DualBandSignature {
+    pub mean_traj: [f32; E],
+    pub slow_regs: Vec<f32>,
+    pub final_state: AgentState,
+    pub x_last: [f32; E],
+}
+
 #[derive(Debug)]
 pub struct Pnrlm4Block {
     pub a: [f32; E],      // sigmoid(la)
@@ -260,6 +269,90 @@ impl Pnrlm4Model {
         last
     }
 
+    /// Returns `(layer_idx, dim_idx)` coordinates of long-horizon recurrent memory channels
+    /// where learned decay `a = sigmoid(la) >= thresh` (25 dims on `summerAIO/minidora` at `0.95`).
+    pub fn slow_channel_coords(&self, thresh: f32) -> Vec<(usize, usize)> {
+        let mut coords = Vec::new();
+        for (l, blk) in self.blocks.iter().enumerate() {
+            for (d, &ad) in blk.a.iter().enumerate() {
+                if ad >= thresh {
+                    coords.push((l, d));
+                }
+            }
+        }
+        if coords.is_empty() {
+            for (l, blk) in self.blocks.iter().enumerate() {
+                let mut idx_a: Vec<(usize, f32)> = blk.a.iter().copied().enumerate().collect();
+                idx_a.sort_unstable_by(|x, y| y.1.total_cmp(&x.1));
+                for &(d, _) in idx_a.iter().take(4) {
+                    coords.push((l, d));
+                }
+            }
+        }
+        coords
+    }
+
+    /// Extracts frozen `minidora`'s dual-band feature-extraction signature.
+    pub fn extract_dual_band_signature(
+        &self,
+        pixels: &[[u8; 3]],
+        slow_coords: &[(usize, usize)],
+    ) -> DualBandSignature {
+        let mut state = AgentState::new();
+        let mut mean_traj = [0.0f32; E];
+        let mut x_last = [0.0f32; E];
+
+        if !pixels.is_empty() {
+            let inv_len = 1.0f32 / (pixels.len() as f32);
+            for &px in pixels {
+                x_last = self.step_pixel_unscaled(px, &mut state, 0.0, 1, 0);
+                let h_norm = self.apply_final_norm(&x_last);
+                for d in 0..E {
+                    mean_traj[d] += h_norm[d] * inv_len;
+                }
+            }
+            l2_normalize_in_place(&mut mean_traj);
+        }
+
+        let mut slow_regs = Vec::with_capacity(slow_coords.len());
+        for &(l, d) in slow_coords {
+            slow_regs.push(state.layers[l][d]);
+        }
+        l2_normalize_slice_in_place(&mut slow_regs);
+
+        DualBandSignature {
+            mean_traj,
+            slow_regs,
+            final_state: state,
+            x_last,
+        }
+    }
+
+    /// Evaluates exact sub-byte conditional log-probabilities `(log p(r), log p(g|r), log p(b|r,g))`.
+    pub fn rgb_triple_log_probs(&self, h_normed: &[f32; E], rgb: [u8; 3]) -> [f32; 3] {
+        let mut logits = [0.0f32; V];
+        matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+        let lp_r = log_softmax_at(&logits, rgb[0] as usize);
+
+        let mut rh = [0.0f32; E];
+        let r_off = (rgb[0] as usize) * E;
+        for d in 0..E {
+            rh[d] = h_normed[d] + self.cr[r_off + d];
+        }
+        matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+        let lp_g = log_softmax_at(&logits, rgb[1] as usize);
+
+        let mut rgh = [0.0f32; E];
+        let g_off = (rgb[1] as usize) * E;
+        for d in 0..E {
+            rgh[d] = rh[d] + self.cg[g_off + d];
+        }
+        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        let lp_b = log_softmax_at(&logits, rgb[2] as usize);
+
+        [lp_r, lp_g, lp_b]
+    }
+
     pub fn apply_final_norm(&self, x_unscaled: &[f32; E]) -> [f32; E] {
         let mut out = [0.0f32; E];
         rms_norm_256(x_unscaled, &self.nf, &mut out);
@@ -317,6 +410,86 @@ pub fn pack_utf8_to_pixels(raw: &[u8]) -> (Vec<[u8; 3]>, &[u8]) {
         .map(|c| [c[0], c[1], c[2]])
         .collect();
     (pixels, &raw[full_len..])
+}
+
+pub fn align_utf8_rgb3(raw: &[u8]) -> Vec<u8> {
+    let pad = (3 - (raw.len() % 3)) % 3;
+    let mut out = Vec::with_capacity(raw.len() + pad);
+    out.extend_from_slice(raw);
+    for _ in 0..pad {
+        out.push(b' ');
+    }
+    out
+}
+
+pub fn pack_aligned_rgb3(text: &str) -> Vec<[u8; 3]> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let aligned = align_utf8_rgb3(text.as_bytes());
+    aligned
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect()
+}
+
+pub fn decode_valid_utf8_prefix(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(e) => {
+            let valid_up_to = e.valid_up_to();
+            if e.error_len().is_none() {
+                std::str::from_utf8(&bytes[..valid_up_to])
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
+    }
+}
+
+#[inline]
+fn log_softmax_at(logits: &[f32; V], target: usize) -> f32 {
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits.iter() {
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for &v in logits.iter() {
+        sum_exp += (v - max_v).exp();
+    }
+    (logits[target] - max_v) - sum_exp.ln()
+}
+
+#[inline]
+pub fn l2_normalize_in_place(v: &mut [f32; E]) {
+    let mut sq = 0.0f32;
+    for &x in v.iter() {
+        sq += x * x;
+    }
+    if sq > 1e-12 {
+        let inv = 1.0 / sq.sqrt();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+#[inline]
+pub fn l2_normalize_slice_in_place(v: &mut [f32]) {
+    let mut sq = 0.0f32;
+    for &x in v.iter() {
+        sq += x * x;
+    }
+    if sq > 1e-12 {
+        let inv = 1.0 / sq.sqrt();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
 }
 
 #[inline]

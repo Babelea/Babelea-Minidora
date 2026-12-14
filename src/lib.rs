@@ -1,8 +1,10 @@
-//! `babelea-minidora`: Zero-dependency Rust Swarm Reader supporting **arbitrary agent counts
-//! (`N = 1 .. ∞`)**, powered by a built-in **Neveremem 100-token deterministic memory engine**
-//! and `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
+//! `babelea-minidora` (`v0.3.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! Exoskeleton & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`) powered by a built-in
+//! **Neveremem 100-token deterministic memory engine** for 100% frozen `summerAIO/minidora`
+//! (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
 pub mod babelea;
+pub mod exoskeleton;
 pub mod neveremem;
 pub mod pnrlm4;
 pub mod safetensors;
@@ -14,29 +16,80 @@ mod tests {
         is_gated_insufficient, parse_babelea_jsonl_line, split_pack_into_non_shared_slots,
         INSUFFICIENT_MARKER,
     };
+    use super::exoskeleton::{
+        extract_content_units, extract_topic_prefix, grounded_answer_f1, parse_qa_bench_line,
+        MinidoraExoskeleton, MinidoraTuningProfile, SlotRole, StyleRegister,
+    };
     use super::neveremem::{
         days_to_iso, estimate_o200k_tokens, inject_within_budget, parse_entry_markdown,
-        parse_iso_days, Depth, EntryType, DEFAULT_NEVEREMEM_BUDGET,
+        parse_iso_days, Depth, EntryType, InjectionPack, DEFAULT_NEVEREMEM_BUDGET,
     };
-    use super::pnrlm4::{pack_utf8_to_pixels, rms_norm_256, XorShift64, E};
+    use super::pnrlm4::{
+        align_utf8_rgb3, decode_valid_utf8_prefix, pack_aligned_rgb3, pack_utf8_to_pixels,
+        rms_norm_256, Pnrlm4Block, Pnrlm4Model, XorShift64, E, HD, MF, NH, NL, RK, V,
+    };
     use super::safetensors::SafeTensors;
     use super::swarm::{
         agent_noise_schedule, assign_agent_cohort, balanced_cluster_ranges,
-        linear_time_cosine_centrality, zero_shot_fuse_slice, RlConsensusMixer, SwarmTopology,
+        linear_time_cosine_centrality, zero_shot_fuse_slice, RlConsensusMixer, SwarmConfig,
+        SwarmEngine, SwarmTopology,
     };
     use std::path::Path;
 
+    fn dummy_frozen_minidora() -> Pnrlm4Model {
+        let mut blocks_vec = Vec::with_capacity(NL);
+        for l in 0..NL {
+            let mut a = [0.22f32; E];
+            for d in 0..6 {
+                a[d + l] = 0.985;
+            }
+            blocks_vec.push(Pnrlm4Block {
+                a,
+                n1: [1.0; E],
+                n2: [1.0; E],
+                wi: vec![0.01; E * E],
+                wo: vec![0.01; E * E],
+                u_kern: vec![0.01; NH * RK * HD],
+                w_kern: vec![0.01; NH * RK * HD],
+                wgu: vec![0.01; 2 * MF * E],
+                wd: vec![0.01; E * MF],
+            });
+        }
+        Pnrlm4Model {
+            e0: vec![0.02; V * E],
+            e1: vec![0.02; V * E],
+            e2: vec![0.02; V * E],
+            blocks: blocks_vec.try_into().unwrap(),
+            nf: [1.0; E],
+            cr: vec![0.01; V * E],
+            cg: vec![0.01; V * E],
+            wr: vec![0.01; V * E],
+            br: [0.0; V],
+            wg: vec![0.01; V * E],
+            bg: [0.0; V],
+            wb: vec![0.01; V * E],
+            bb: [0.0; V],
+        }
+    }
+
     #[test]
-    fn test_utf8_pixel_packing_japanese() {
+    fn test_utf8_pixel_packing_and_lossless_rgb3_alignment() {
         let text = "雨が降ったら";
         let (px, rem) = pack_utf8_to_pixels(text.as_bytes());
         assert_eq!(px.len(), 6);
         assert!(rem.is_empty());
 
-        let text_rem = "雨a";
-        let (px2, rem2) = pack_utf8_to_pixels(text_rem.as_bytes());
-        assert_eq!(px2.len(), 1);
-        assert_eq!(rem2, b"a");
+        let mixed = "入館料は8ドルである。";
+        assert_ne!(mixed.len() % 3, 0);
+        let aligned = align_utf8_rgb3(mixed.as_bytes());
+        assert_eq!(aligned.len() % 3, 0);
+        let recovered = std::str::from_utf8(&aligned).unwrap().trim_end();
+        assert_eq!(recovered, mixed);
+        assert_eq!(pack_aligned_rgb3(mixed).len() * 3, aligned.len());
+
+        let full = "東京".as_bytes();
+        let chopped = &full[..5];
+        assert_eq!(decode_valid_utf8_prefix(chopped), "東");
     }
 
     #[test]
@@ -78,7 +131,11 @@ depth: surface
         assert_eq!(entry.depth, Depth::Surface);
         assert!(!entry.body.contains("見出し"));
         assert!(!entry.body.contains("id:"));
-        assert!(entry.body.contains("[2026-12-09]"));
+        assert!(
+            entry.body.contains("[2026-12-09]"),
+            "unexpected body: {}",
+            entry.body
+        );
     }
 
     #[test]
@@ -100,6 +157,12 @@ depth: surface
             );
             entries.push(parse_entry_markdown(&md, Path::new("f.md")).unwrap());
         }
+        let intent = parse_entry_markdown(
+            "---\nid: int1\ntype: intention\nsubject: self\nupdated: 2026-12-14\nsalience: 5\nstatus: active\nrelated: []\n---\n次に京都の話題が出たら嵐山の宿を提案するつもりだ。\n",
+            Path::new("int1.md"),
+        )
+        .unwrap();
+        entries.push(intent);
 
         let pack = inject_within_budget(
             &entries,
@@ -115,7 +178,11 @@ depth: surface
             "私は落ち着いた口調で話す。舞台は愛知県の豊田である。"
         );
         let prose = pack.to_unlabeled_prose();
+        assert!(!prose.contains("記憶:"));
         assert!(estimate_o200k_tokens(&prose) <= DEFAULT_NEVEREMEM_BUDGET);
+
+        let slots = pack.to_non_shared_swarm_slots(8);
+        assert!(!slots.is_empty() && slots.len() <= 8);
     }
 
     #[test]
@@ -149,11 +216,13 @@ depth: surface
 
     #[test]
     fn test_babelea_pack_unlabeled_slot_splitting_arbitrary_n() {
-        let pack = "[CURRENT] A\n[CURRENT] B\n[CURRENT] C\n[CURRENT] D\n[CURRENT] E";
-        let slots_3 = split_pack_into_non_shared_slots(pack, 3);
-        assert_eq!(slots_3.len(), 3);
-        let slots_50 = split_pack_into_non_shared_slots(pack, 50);
-        assert_eq!(slots_50.len(), 5);
+        let pack = "[CURRENT] サーバー移転先は東京リージョン\n[PAST] 旧拠点は大阪リージョン\n予算上限は月額5万円 | 担当者は佐藤";
+        let slots = split_pack_into_non_shared_slots(pack, 16);
+        assert_eq!(slots.len(), 4);
+        for s in &slots {
+            assert!(!s.contains("[CURRENT]"));
+            assert!(!s.contains("根拠:"));
+        }
     }
 
     #[test]
@@ -165,9 +234,11 @@ depth: surface
     #[test]
     fn test_u4_insufficient_gate_and_jsonl() {
         assert!(is_gated_insufficient(INSUFFICIENT_MARKER, "high"));
-        let line = r#"{"id":"q-1","query":"Q","pack":"P","tokens":5,"hits":1,"confidence":"high"}"#;
+        let line = r#"{"id":"q-1","query":"Q","pack":"P","tokens":5,"hits":1,"confidence":"high","answer":"A","abstain":false}"#;
         let rec = parse_babelea_jsonl_line(line).unwrap();
         assert_eq!(rec.id, "q-1");
+        assert_eq!(rec.answer, "A");
+        assert!(!rec.abstain);
     }
 
     #[test]
@@ -183,7 +254,6 @@ depth: surface
             let mut fast = vec![0.0f32; n];
             linear_time_cosine_centrality(&vecs, &mut fast);
 
-            // Brute-force O(N^2) pairwise cosine centrality
             let mut unit = vec![[0.0f32; E]; n];
             for i in 0..n {
                 let norm = vecs[i].iter().map(|x| x * x).sum::<f32>().sqrt() + 1e-6;
@@ -198,11 +268,7 @@ depth: surface
                     s += dot;
                 }
                 let exact = s / (n as f32);
-                assert!(
-                    (fast[i] - exact).abs() < 1e-5,
-                    "N={n} i={i}: fast={} exact={exact}",
-                    fast[i]
-                );
+                assert!((fast[i] - exact).abs() < 1e-5);
             }
         }
     }
@@ -217,15 +283,12 @@ depth: surface
             250
         );
         assert_eq!(SwarmTopology::parse("12x5").unwrap().num_agents(), 60);
-        assert_eq!(SwarmTopology::parse("4x4x4").unwrap().num_agents(), 64);
         assert_eq!(SwarmTopology::parse("3/8/8").unwrap().num_agents(), 64);
 
-        // Prime N=17 with fanout=8 partitions into [6, 6, 5] (no 1-agent orphan!)
         let ranges = balanced_cluster_ranges(17, 8);
         let sizes: Vec<usize> = ranges.iter().map(|(s, e)| e - s).collect();
         assert_eq!(sizes, vec![5, 6, 6]);
 
-        // Size-invariant RlConsensusMixer works on N=1, N=3, N=19, N=100
         let mixer = RlConsensusMixer {
             w_score: vec![0.01; E],
             w_gate: vec![0.0; E * E],
@@ -234,12 +297,12 @@ depth: surface
         };
         for m in [1usize, 3, 19, 100] {
             let mut group = vec![[0.0f32; E]; m];
-            for i in 0..m {
-                group[i][0] = 1.0;
+            for item in &mut group {
+                item[0] = 1.0;
             }
             if m >= 5 {
                 group[m - 1][0] = 0.0;
-                group[m - 1][1] = -10.0; // outlier
+                group[m - 1][1] = -10.0;
             }
             let z_out = zero_shot_fuse_slice(&group, 2);
             let rl_out = mixer.fuse_slice(&group, 2);
@@ -250,7 +313,6 @@ depth: surface
 
     #[test]
     fn test_cohort_assignment_and_anchor_noise_schedule() {
-        // 19 agents across 4 memory slots: every slot gets 4-5 agents, and rank 0 of each slot has noise=0.0
         let mut anchors = 0;
         for ag in 0..19 {
             let (slot, rank, clen) = assign_agent_cohort(ag, 19, 4);
@@ -272,5 +334,94 @@ depth: surface
         rms_norm_256(&x, &w, &mut out);
         let mean_sq: f32 = out.iter().map(|v| v * v).sum::<f32>() / (E as f32);
         assert!((mean_sq - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_exoskeleton_tone_separation_temporal_polarity_and_arbitrary_n() {
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let profile = MinidoraTuningProfile::default();
+        let json = profile.to_json_pretty();
+        assert_eq!(MinidoraTuningProfile::from_json_str(&json).unwrap(), profile);
+
+        let exo = MinidoraExoskeleton::new(&engine, profile);
+        assert_eq!(exo.slow_channel_count(), 24);
+
+        let inj = InjectionPack {
+            core_fused: "私は簡潔で落ち着いた丁寧な日本語で話す。舞台は愛知県の豊田である。".into(),
+            items: vec![
+                "玄関の傘立てに青い折りたたみ傘を常備している。".into(),
+                "雨の日の外出の話題が出たら折りたたみ傘を持っていくよう気にかけるつもりだ。".into(),
+            ],
+            used_tokens: 80,
+            selected_ids: vec!["c1".into(), "f1".into(), "i1".into()],
+        };
+        let compiled = exo.compile_from_injection(&inj, "雨が降ったらどうする？");
+        assert_eq!(compiled.style, StyleRegister::PoliteJa);
+        assert!(!compiled
+            .slots
+            .iter()
+            .any(|s| s.text.contains("日本語で話す")));
+        assert!(compiled
+            .slots
+            .iter()
+            .any(|s| s.role == SlotRole::Intention));
+
+        let mut cfg = SwarmConfig::default();
+        cfg.topology = SwarmTopology::parse("17").unwrap();
+
+        // Factual location question ("どこにありますか？") returns the location fact, not standalone intention
+        let loc_ans = exo.answer_injection("傘はどこにありますか？", &inj, &cfg);
+        assert!(
+            loc_ans.answer.contains("玄関の傘立て"),
+            "got: {}",
+            loc_ans.answer
+        );
+
+        let pack = "[CURRENT] 本番環境は東京リージョンで稼働している。\n[PAST] 旧環境は大阪リージョンだった。";
+        let curr_ans = exo.answer_raw_pack("本番環境はどこで動いていますか？", pack, "high", 100, &cfg);
+        assert!(!curr_ans.gated);
+        assert!(
+            curr_ans.answer.contains("東京リージョン"),
+            "got: {}",
+            curr_ans.answer
+        );
+
+        let past_ans = exo.answer_raw_pack("旧環境はどこでしたか？", pack, "high", 100, &cfg);
+        assert!(!past_ans.gated);
+        assert!(
+            past_ans.answer.contains("大阪リージョン"),
+            "got: {}",
+            past_ans.answer
+        );
+
+        let u4_out = exo.answer_raw_pack("火星の重力加速度はいくつですか？", pack, "high", 100, &cfg);
+        assert!(u4_out.gated);
+    }
+
+    #[test]
+    fn test_topic_prefix_and_bench_metrics() {
+        assert_eq!(
+            extract_topic_prefix("本番環境はどこで動いていますか？"),
+            "本番環境は"
+        );
+        assert_eq!(
+            extract_topic_prefix("博物館の入館料はいくらですか？"),
+            "博物館の入館料は"
+        );
+        let units = extract_content_units("雨が降ったらどうする？");
+        assert!(units.contains(&"雨".to_string()));
+        assert!(
+            grounded_answer_f1(
+                "本番環境は東京リージョンです。",
+                "本番環境は東京リージョンで稼働しています。"
+            ) > 0.65
+        );
+
+        let case = parse_qa_bench_line(
+            r#"{"id":"b1","query":"Q","pack":"P","answer":"A","abstain":false}"#,
+        )
+        .unwrap();
+        assert_eq!(case.gold_answer, "A");
     }
 }

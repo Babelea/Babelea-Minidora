@@ -1,7 +1,8 @@
 //! Native bridge to Babelea (`babelea pipe` JSONL stream) routed through the
-//! Neveremem 100-token unlabeled compressor, dynamic $N$-agent slot partitioning,
-//! and `U4` `[EVIDENCE: INSUFFICIENT]` gate.
+//! Minidora-dedicated deterministic Exoskeleton (`v0.3.0`), Neveremem 100-token
+//! unlabeled compressor, dynamic $N$-agent cohort partitioning, and `U4` gate.
 
+use crate::exoskeleton::{MinidoraExoskeleton, MinidoraTuningProfile};
 use crate::neveremem::{compress_raw_pack_to_budget, DEFAULT_NEVEREMEM_BUDGET};
 use crate::swarm::{SwarmConfig, SwarmEngine};
 
@@ -16,6 +17,8 @@ pub struct BabeleaPipeRecord {
     pub confidence: String,
     pub hits: usize,
     pub tokens: usize,
+    pub answer: String,
+    pub abstain: bool,
 }
 
 /// Distills a pack into up to `max_slots` (scaled dynamically to `N` agents) Neveremem-compliant
@@ -41,8 +44,24 @@ pub fn is_gated_insufficient(pack: &str, confidence: &str) -> bool {
         || confidence.eq_ignore_ascii_case("insufficient")
 }
 
-/// Answers a query grounded on a pack compressed through the Neveremem `<= budget_tokens` (100-token)
-/// unlabeled engine and distributed across up to `cfg.topology.max_non_shared_slots()` non-shared slots.
+/// Answers a query grounded on a pack using the Minidora-dedicated deterministic exoskeleton
+/// (`MinidoraExoskeleton`) with a custom `MinidoraTuningProfile`.
+pub fn answer_babelea_pack_with_profile(
+    engine: &SwarmEngine<'_>,
+    query: &str,
+    pack: &str,
+    confidence: &str,
+    budget_tokens: usize,
+    profile: &MinidoraTuningProfile,
+    cfg: &SwarmConfig,
+) -> (String, bool, usize) {
+    let exo = MinidoraExoskeleton::new(engine, profile.clone());
+    let out = exo.answer_raw_pack(query, pack, confidence, budget_tokens, cfg);
+    (out.answer, out.gated, out.used_tokens)
+}
+
+/// Answers a query grounded on a pack compressed through the `<= budget_tokens` (100-token)
+/// Minidora-dedicated deterministic exoskeleton.
 pub fn answer_babelea_pack_with_budget(
     engine: &SwarmEngine<'_>,
     query: &str,
@@ -51,15 +70,15 @@ pub fn answer_babelea_pack_with_budget(
     budget_tokens: usize,
     cfg: &SwarmConfig,
 ) -> (String, bool, usize) {
-    if is_gated_insufficient(pack, confidence) {
-        return (DEFAULT_ABSTENTION_JA.to_string(), true, 0);
-    }
-    let max_slots = cfg.topology.max_non_shared_slots();
-    let (slots, used_toks) =
-        split_pack_into_non_shared_slots_with_budget(pack, query, max_slots, budget_tokens);
-    let shared_prompt = format!("{query}  \n### アシスタント:\n");
-    let answer = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, cfg);
-    (answer, false, used_toks)
+    answer_babelea_pack_with_profile(
+        engine,
+        query,
+        pack,
+        confidence,
+        budget_tokens,
+        &MinidoraTuningProfile::default(),
+        cfg,
+    )
 }
 
 pub fn answer_babelea_pack(
@@ -80,8 +99,12 @@ pub fn answer_babelea_pack(
     (ans, gated)
 }
 
-/// Minimal zero-dependency parser for a single `babelea pipe` JSONL line.
 pub fn parse_babelea_jsonl_line(line: &str) -> Result<BabeleaPipeRecord, String> {
+    parse_babelea_jsonl_ext(line)
+}
+
+/// Minimal zero-dependency parser for `babelea pipe` and `babelea-minidora tune` JSONL lines.
+pub fn parse_babelea_jsonl_ext(line: &str) -> Result<BabeleaPipeRecord, String> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err("expected JSON object line".into());
@@ -126,6 +149,16 @@ pub fn parse_babelea_jsonl_line(line: &str) -> Result<BabeleaPipeRecord, String>
             "confidence" => {
                 let (v, next) = parse_json_str(bytes, i)?;
                 rec.confidence = v;
+                i = next;
+            }
+            "answer" | "gold" => {
+                let (v, next) = parse_json_str(bytes, i)?;
+                rec.answer = v;
+                i = next;
+            }
+            "abstain" | "gated" => {
+                let (tok, next) = parse_raw_token(bytes, i);
+                rec.abstain = tok.eq_ignore_ascii_case("true");
                 i = next;
             }
             "hits" => {

@@ -1,14 +1,17 @@
-//! `babelea-minidora` CLI — supports arbitrary Swarm sizes `N = 1 .. ∞` (`--agents N`, `--fanout F`,
-//! or `--mode <N | flat:N | auto:N:F | AxBxC | 3/8 | 3/8/8>`).
+//! `babelea-minidora` CLI (`v0.3.0`) — Minidora-dedicated deterministic Babelea Exoskeleton
+//! & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora` (`PNRLM4`).
 
 use babelea_minidora::babelea::{
-    answer_babelea_pack_with_budget, json_escape, parse_babelea_jsonl_line,
+    answer_babelea_pack_with_profile, json_escape, parse_babelea_jsonl_line,
+};
+use babelea_minidora::exoskeleton::{
+    load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
 };
 use babelea_minidora::neveremem::{
     apply_deterministic_decay, build_repository_index, inject_within_budget, load_memory_repo,
     DEFAULT_NEVEREMEM_BUDGET,
 };
-use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, E, MF, NH, NL, RK, HD, V};
+use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, E, HD, MF, NH, NL, RK, V};
 use babelea_minidora::safetensors::SafeTensors;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
@@ -21,20 +24,23 @@ use std::time::Instant;
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--today YYYY-MM-DD] [--show-injected]
+  babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
   babelea-minidora decay    --memory <repo_dir> --today <YYYY-MM-DD>
-  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
-  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
-  babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--mixer <rl.safetensors>]
+  babelea-minidora answer   --weights <model.safetensors> --query <text> --pack <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json]
+  babelea-minidora pipe     --weights <model.safetensors> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--profile tuning.json]
+  babelea-minidora tune     --weights <model.safetensors> --qa <bench.jsonl> [--out tuning.json] [--agents N] [--rounds R] [--budget 100]
   babelea-minidora bench    [--agents 16,64,256] [--steps 32] [--weights <model.safetensors>] [--fanout F] [--rounds R] [--seed S]
+  babelea-minidora generate --weights <model.safetensors> --prompt <text> [--agents N] [--fanout F] [--mode SPEC] [--max-pixels N] [--temp F] [--noise F] [--mixer <rl.safetensors>]
   babelea-minidora inspect  --weights <model.safetensors>
 
-Swarm Topology Options:
-  --agents, -n <N>    Any positive integer agent count (e.g. 1, 5, 17, 64, 100, 512)
-  --fanout <F>        Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
-  --mode, -m <SPEC>   Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8"
+Exoskeleton & Swarm Options:
+  --agents, -n <N>      Any positive integer agent count (or comma list for bench, e.g. 16,64,256)
+  --fanout <F>          Max tree reduction fanout when using --agents (default 8; 0 = flat single-tier)
+  --mode, -m <SPEC>     Topology shorthand: <N>, flat:<N>, auto:<N>:<F>, <A>x<B>x<C>, single, 3/8, 3/8/8
+  --profile <FILE>      Load/override deterministic MinidoraTuningProfile JSON (zero weight modification)
+  --raw-decode          Bypass Layer-4 Contrastive Lattice and run unconstrained raw Byte-RGB generation"
     );
 }
 
@@ -48,6 +54,9 @@ fn main() {
     let sub = args[0].as_str();
     let mut weights_path: Option<PathBuf> = None;
     let mut mixer_path: Option<PathBuf> = None;
+    let mut profile_path: Option<PathBuf> = None;
+    let mut qa_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
     let mut memory_dir: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut query = String::new();
@@ -55,10 +64,12 @@ fn main() {
     let mut today: Option<String> = None;
     let mut audience: Option<String> = None;
     let mut budget: usize = DEFAULT_NEVEREMEM_BUDGET;
+    let mut tune_rounds: usize = 3;
+    let mut bench_steps: usize = 32;
     let mut show_injected = false;
+    let mut raw_decode = false;
     let mut explicit_agents_raw: Option<String> = None;
     let mut explicit_fanout: Option<usize> = None;
-    let mut bench_steps: usize = 32;
     let mut cfg = SwarmConfig::default();
 
     let mut i = 1usize;
@@ -70,6 +81,18 @@ fn main() {
             }
             "--mixer" if i + 1 < args.len() => {
                 mixer_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--qa" if i + 1 < args.len() => {
+                qa_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--out" | "-o" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--memory" | "-M" if i + 1 < args.len() => {
@@ -104,6 +127,10 @@ fn main() {
                 show_injected = true;
                 i += 1;
             }
+            "--raw-decode" => {
+                raw_decode = true;
+                i += 1;
+            }
             "--agents" | "-n" if i + 1 < args.len() => {
                 explicit_agents_raw = Some(args[i + 1].clone());
                 i += 2;
@@ -122,7 +149,7 @@ fn main() {
             }
             "--fanout" if i + 1 < args.len() => {
                 let f: usize = args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("error: --fanout requires a non-negative integer");
+                    eprintln!("error: --fanout expects a non-negative integer");
                     std::process::exit(1);
                 });
                 explicit_fanout = Some(f);
@@ -152,7 +179,9 @@ fn main() {
                 i += 2;
             }
             "--rounds" if i + 1 < args.len() => {
-                cfg.comm_rounds = args[i + 1].parse().unwrap_or(2);
+                let r = args[i + 1].parse().unwrap_or(2);
+                cfg.comm_rounds = r;
+                tune_rounds = r;
                 i += 2;
             }
             "--seed" if i + 1 < args.len() => {
@@ -177,13 +206,28 @@ fn main() {
                 eprintln!("error: --agents must be >= 1");
                 std::process::exit(1);
             }
-            let fanout = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
-            cfg.topology = SwarmTopology::with_agents_and_fanout(n, fanout).unwrap();
+            let f = explicit_fanout.unwrap_or(DEFAULT_TREE_FANOUT);
+            cfg.topology = SwarmTopology::with_agents_and_fanout(n, f).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
         } else if let Some(f) = explicit_fanout {
-            let current_n = cfg.topology.num_agents();
-            cfg.topology = SwarmTopology::with_agents_and_fanout(current_n, f).unwrap();
+            let n = cfg.topology.num_agents();
+            cfg.topology = SwarmTopology::with_agents_and_fanout(n, f).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
         }
     }
+
+    let profile = if let Some(ref p) = profile_path {
+        MinidoraTuningProfile::load_json(p).unwrap_or_else(|e| {
+            eprintln!("failed to load tuning profile {}: {e}", p.display());
+            std::process::exit(1);
+        })
+    } else {
+        MinidoraTuningProfile::default()
+    };
 
     match sub {
         "index" => {
@@ -239,13 +283,12 @@ fn main() {
             return;
         }
         "bench" => {
-            let agent_counts = parse_agent_list(
-                explicit_agents_raw.as_deref().unwrap_or("16,64,256"),
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            });
+            let agent_counts =
+                parse_agent_list(explicit_agents_raw.as_deref().unwrap_or("16,64,256"))
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    });
             let (model, weight_src) = match weights_path.as_deref() {
                 Some(p) => {
                     let st = SafeTensors::load(p).unwrap_or_else(|e| {
@@ -256,6 +299,7 @@ fn main() {
                         eprintln!("invalid PNRLM4 weights: {e}");
                         std::process::exit(1);
                     });
+                    drop(st);
                     (m, p.display().to_string())
                 }
                 None => (dummy_pnrlm4_model(), "in-memory-dummy".to_string()),
@@ -301,29 +345,42 @@ fn main() {
         eprintln!("failed to load safetensors: {e}");
         std::process::exit(1);
     });
-
-    if sub == "inspect" {
-        println!(
-            "file: {}\ntensors: {}\ntotal_params: {} ({:.2} MiB F32 equiv)",
-            w_path.display(),
-            st.tensors.len(),
-            st.total_params(),
-            (st.total_params() * 4) as f64 / (1024.0 * 1024.0)
-        );
-        let mut names: Vec<&String> = st.tensors.keys().collect();
-        names.sort();
-        for name in names {
-            let t = &st.tensors[name];
-            println!("  {name:<16} shape={:?}", t.shape);
-        }
-        return;
-    }
+    let tensor_count = st.tensors.len();
+    let total_params = st.total_params();
 
     let model = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
         eprintln!("invalid PNRLM4 weights: {e}");
         std::process::exit(1);
     });
     drop(st);
+
+    if sub == "inspect" {
+        let slow = model.slow_channel_coords(profile.slow_decay_thresh);
+        println!(
+            "file: {}\ntensors: {}\ntotal_params: {} ({:.2} MiB F32 equiv, 100% frozen)\nslow_channels (a >= {:.2}): {}/1024 dims",
+            w_path.display(),
+            tensor_count,
+            total_params,
+            (total_params * 4) as f64 / (1024.0 * 1024.0),
+            profile.slow_decay_thresh,
+            slow.len()
+        );
+        for (l, blk) in model.blocks.iter().enumerate() {
+            let mut sorted_a = blk.a.to_vec();
+            sorted_a.sort_by(|a, b| a.total_cmp(b));
+            let med = 0.5 * (sorted_a[127] + sorted_a[128]);
+            let n_slow = blk
+                .a
+                .iter()
+                .filter(|&&x| x >= profile.slow_decay_thresh)
+                .count();
+            println!(
+                "  layer {l}: decay min={:.4} median={:.4} max={:.4} slow(>={:.2})={n_slow}/256",
+                sorted_a[0], med, sorted_a[255], profile.slow_decay_thresh
+            );
+        }
+        return;
+    }
 
     let rl_mixer = mixer_path.as_deref().map(|p: &Path| {
         let mst = SafeTensors::load(p).unwrap_or_else(|e| {
@@ -337,9 +394,8 @@ fn main() {
     });
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
-    let topo_label = cfg.topology.label();
     let n_agents = cfg.topology.num_agents();
-    let eff_m = (n_agents as f64) * 3.420_160;
+    let eff_m = (n_agents as f64) * 3.42016;
 
     match sub {
         "ask" => {
@@ -363,42 +419,78 @@ fn main() {
                 today.as_deref(),
                 audience.as_deref(),
             );
-            let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
-            if show_injected {
+
+            if raw_decode {
+                let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
+                let shared_prompt = format!("{query}  \n### アシスタント:\n");
+                let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
-                    "--- injected ({}/{} tok, {} non-shared slots -> {} agents) ---",
+                    "[raw-decode topology={} agents={} eff={:.2}M mem_tok={}/{} load={:.1}ms gen={:.1}ms]",
+                    cfg.topology.label(),
+                    n_agents,
+                    eff_m,
                     inj.used_tokens,
                     budget,
-                    slots.len(),
-                    n_agents
+                    load_ms,
+                    elapsed_ms
                 );
-                for (si, sl) in slots.iter().enumerate() {
-                    eprintln!("  [slot {si}] {}", sl.trim().replace('\n', " / "));
+                println!("{ans}");
+                return;
+            }
+
+            let exo = MinidoraExoskeleton::new(&engine, profile);
+            if show_injected {
+                let compiled = exo.compile_from_injection(&inj, &query);
+                eprintln!(
+                    "--- exoskeleton micro-slots ({}/{} tok, style={:?}, slow_dims={}) ---",
+                    inj.used_tokens,
+                    budget,
+                    compiled.style,
+                    exo.slow_channel_count()
+                );
+                for (si, sl) in compiled.slots.iter().enumerate() {
+                    eprintln!(
+                        "  [slot {si} role={:?} px={}] {}",
+                        sl.role,
+                        sl.aligned_pixels.len(),
+                        sl.text
+                    );
                 }
             }
-            let shared_prompt = format!("{query}  \n### アシスタント:\n");
-            let ans = engine.generate_with_non_shared_contexts(&slots, &shared_prompt, &cfg);
+            let out = exo.answer_injection(&query, &inj, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M mem_tok={}/{} slots={} load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
-                inj.used_tokens,
+                "[exoskeleton topology={} agents={} eff={:.2}M mem_tok={}/{} slots={} res={:.3} gated={} load={:.1}ms exec={:.1}ms]",
+                cfg.topology.label(),
+                n_agents,
+                eff_m,
+                out.used_tokens,
                 budget,
-                slots.len()
+                out.active_slots,
+                out.top_resonance,
+                out.gated,
+                load_ms,
+                elapsed_ms
             );
-            println!("{ans}");
+            println!("{}", out.answer);
         }
         "generate" => {
             if prompt.is_empty() {
                 eprintln!("error: --prompt <text> is required for generate");
                 std::process::exit(1);
             }
-            let formatted = format!("{prompt}  \n### アシスタント:\n");
+            let formatted = format!("### ユーザー:\n{prompt}  \n### アシスタント:\n");
             let t0 = Instant::now();
             let ans = engine.generate_with_non_shared_contexts(&[], &formatted, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
-                n_agents * 4
+                "[topology={} agents={} eff={:.2}M load={:.1}ms gen={:.1}ms]",
+                cfg.topology.label(),
+                n_agents,
+                eff_m,
+                load_ms,
+                elapsed_ms
             );
             println!("{ans}");
         }
@@ -408,11 +500,19 @@ fn main() {
                 std::process::exit(1);
             }
             let t0 = Instant::now();
-            let (ans, gated, used_toks) =
-                answer_babelea_pack_with_budget(&engine, &query, &pack, "high", budget, &cfg);
+            let (ans, gated, used_toks) = answer_babelea_pack_with_profile(
+                &engine, &query, &pack, "high", budget, &profile, &cfg,
+            );
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M budget_tok={used_toks}/{budget} gated={gated} gen={elapsed_ms:.1}ms]"
+                "[exoskeleton topology={} agents={} eff={:.2}M budget_tok={}/{} gated={} exec={:.1}ms]",
+                cfg.topology.label(),
+                n_agents,
+                eff_m,
+                used_toks,
+                budget,
+                gated,
+                elapsed_ms
             );
             println!("{ans}");
         }
@@ -420,6 +520,8 @@ fn main() {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
+            let exo = MinidoraExoskeleton::new(&engine, profile);
+            let topo_label = cfg.topology.label();
             for line_res in stdin.lock().lines() {
                 let Ok(line) = line_res else { break };
                 let trimmed = line.trim();
@@ -435,30 +537,61 @@ fn main() {
                     query.as_str()
                 };
                 let t0 = Instant::now();
-                let (ans, gated, used_toks) = answer_babelea_pack_with_budget(
-                    &engine,
-                    q,
-                    &rec.pack,
-                    &rec.confidence,
-                    budget,
-                    &cfg,
-                );
+                let res = exo.answer_raw_pack(q, &rec.pack, &rec.confidence, budget, &cfg);
                 let reader_us = t0.elapsed().as_micros();
                 let _ = writeln!(
                     out,
-                    "{{\"id\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"hits\":{},\"reader_latency_us\":{}}}",
+                    "{{\"id\":{},\"topology\":{},\"agents\":{},\"gated\":{},\"answer\":{},\"injected_tokens\":{},\"budget\":{},\"resonance\":{:.4},\"hits\":{},\"reader_latency_us\":{}}}",
                     json_escape(&rec.id),
                     json_escape(&topo_label),
                     n_agents,
-                    gated,
-                    json_escape(&ans),
-                    used_toks,
+                    res.gated,
+                    json_escape(&res.answer),
+                    res.used_tokens,
                     budget,
+                    res.top_resonance,
                     rec.hits,
                     reader_us
                 );
                 let _ = out.flush();
             }
+        }
+        "tune" => {
+            let qa_file = qa_path.unwrap_or_else(|| {
+                eprintln!("error: --qa <bench.jsonl> is required for tune");
+                std::process::exit(1);
+            });
+            let cases = load_qa_bench_jsonl(&qa_file).unwrap_or_else(|e| {
+                eprintln!("failed to load QA benchmark {}: {e}", qa_file.display());
+                std::process::exit(1);
+            });
+            let t0 = Instant::now();
+            let report = tune_exoskeleton_profile(
+                &engine,
+                &cases,
+                profile,
+                budget,
+                &cfg,
+                tune_rounds.max(1),
+            );
+            let elapsed_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[tune cases={} agents={} rounds={} initial_f1={:.4} -> final_f1={:.4} elapsed={:.2}s]",
+                report.cases,
+                n_agents,
+                tune_rounds.max(1),
+                report.initial_f1,
+                report.final_f1,
+                elapsed_s
+            );
+            if let Some(ref dest) = out_path {
+                report.best_profile.save_json(dest).unwrap_or_else(|e| {
+                    eprintln!("failed to write profile {}: {e}", dest.display());
+                    std::process::exit(1);
+                });
+                eprintln!("saved tuned MinidoraTuningProfile -> {}", dest.display());
+            }
+            print!("{}", report.best_profile.to_json_pretty());
         }
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -509,7 +642,6 @@ fn dummy_pnrlm4_model() -> Pnrlm4Model {
     let mut br = [0.0f32; V];
     let mut bg = [0.0f32; V];
     let mut bb = [0.0f32; V];
-    // Bias toward printable ASCII bytes so dummy generation doesn't hit EOT (0) immediately.
     br[b'a' as usize] = 4.0;
     bg[b'b' as usize] = 4.0;
     bb[b'c' as usize] = 4.0;

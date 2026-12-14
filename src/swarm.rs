@@ -2,7 +2,7 @@
 //! attention-free mutual communication, balanced ragged tree reduction, explicit $D$-tier
 //! hierarchies, `std::thread::scope` multi-threading, and size-invariant `RlConsensusMixer`.
 
-use crate::pnrlm4::{pack_utf8_to_pixels, sigmoid, AgentState, Pnrlm4Model, XorShift64, E};
+use crate::pnrlm4::{decode_valid_utf8_prefix, pack_aligned_rgb3, pack_utf8_to_pixels, sigmoid, AgentState, Pnrlm4Model, XorShift64, E, NL};
 use crate::safetensors::SafeTensors;
 
 pub const DEFAULT_TREE_FANOUT: usize = 8;
@@ -365,6 +365,56 @@ pub fn zero_shot_fuse_slice(group: &[[f32; E]], rounds: usize) -> [f32; E] {
 
 /// Computes exact average pairwise cosine similarity $\frac{1}{M}\sum_{j=0}^{M-1} \langle u_i, u_j \rangle$
 /// in $O(M \cdot E)$ linear time using the algebraic identity $\langle u_i, \frac{1}{M}\sum_j u_j \rangle$.
+/// Fuses intra-cohort sibling `AgentState`s (`M` agents sharing the SAME fact slot under
+/// distinct Xorshift32 noise trajectories) into a single denoised cohort `AgentState` and `x_last`.
+pub fn fuse_cohort_states_and_hidden(
+    x_slice: &[[f32; E]],
+    state_slice: &[AgentState],
+    rounds: usize,
+    rl_mixer: Option<&RlConsensusMixer>,
+) -> ([f32; E], AgentState) {
+    let m = x_slice.len();
+    if m == 0 {
+        return ([0.0; E], AgentState::new());
+    }
+    if m == 1 {
+        return (x_slice[0], state_slice[0].clone());
+    }
+
+    let fused_x = if let Some(rl) = rl_mixer {
+        rl.fuse_slice(x_slice, rounds)
+    } else {
+        zero_shot_fuse_slice(x_slice, rounds)
+    };
+
+    let mut cent = vec![0.0f32; m];
+    linear_time_cosine_centrality(x_slice, &mut cent);
+    let mut max_c = f32::NEG_INFINITY;
+    for &c in &cent {
+        if c > max_c {
+            max_c = c;
+        }
+    }
+    let mut weights = vec![0.0f32; m];
+    let mut sum = 0.0f32;
+    for i in 0..m {
+        weights[i] = (4.0 * (cent[i] - max_c)).exp();
+        sum += weights[i];
+    }
+    let inv_sum = 1.0 / sum.max(1e-6);
+
+    let mut fused_state = AgentState::new();
+    for (i, st) in state_slice.iter().enumerate() {
+        let w = weights[i] * inv_sum;
+        for l in 0..NL {
+            for d in 0..E {
+                fused_state.layers[l][d] += w * st.layers[l][d];
+            }
+        }
+    }
+    (fused_x, fused_state)
+}
+
 pub fn linear_time_cosine_centrality(vecs: &[[f32; E]], out_cent: &mut [f32]) {
     let m = vecs.len();
     debug_assert_eq!(out_cent.len(), m);
@@ -734,7 +784,7 @@ impl<'a> SwarmEngine<'a> {
             });
         }
 
-        String::from_utf8_lossy(&gen_bytes[remainder.len()..])
+        decode_valid_utf8_prefix(&gen_bytes[remainder.len()..])
             .trim()
             .to_string()
     }
@@ -811,7 +861,7 @@ fn init_single_agent(
     if n_slots > 0 {
         let (slot, _, _) = assign_agent_cohort(ag, total_agents, n_slots);
         if !private_contexts[slot].is_empty() {
-            let (ctx_px, _) = pack_utf8_to_pixels(private_contexts[slot].as_bytes());
+            let ctx_px = pack_aligned_rgb3(&private_contexts[slot]);
             model.encode_pixels_unscaled(&ctx_px, state, ag_noise * 0.5, seed.wrapping_add(17), ag);
         }
     }

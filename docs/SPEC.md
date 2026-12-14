@@ -1,38 +1,30 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.3 — Arbitrary-$N$ Swarm & Neveremem 100-Token Engine）
+# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.3 — Minidora-Dedicated Deterministic Exoskeleton v0.3.0）
 
-## 1. 目的とスケーリング設計
+## 1. 設計原則：Minidora完全凍結 × ガチガチ専用外骨格
 
-**Babelea-Minidora** は、単一の `summerAIO/minidora`（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160** = `13.05 MiB` FP32）をメモリ上で共有したまま、**任意の個体数 $N \in \{1, 2, 3, \dots, \infty\}$（素数・非2冪・数百〜数千個体を含む）** でSwarm駆動できる外部依存ゼロの純粋Rustエンジンである。
+**Babelea-Minidora v0.3.0** は、極小アテンションフリーモデル [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)（`PNRLM4ForByteRGB` / 物理パラメータ数 **3,420,160** / 48テンソル）の重みと順伝播数式を **1bit も変更せず・追加ニューラル重みファイルも不要** としたまま、その物理定数を決定論的に逆利用して任意個体数 $N \ge 1$ の Swarm 読解精度（Token/Char F1 および `U4` 棄権精度）を最大化する純粋 Rust 外骨格（外部依存クレート完全ゼロ・MIT License）である。
 
-| 指定例 | トポロジ | 個体数 $N$ | 実効規模 ($3.42\text{M} \times N$) | 物理重み (F32) | 内部状態メモリ ($4\text{KB} \times N$) |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| `--agents 1` | 単体 | 1 | 3.42M | 13.05 MiB | 4 KB |
-| `--agents 8` (`3/8`) | 1段合意 | 8 | 27.36M相当 | 13.05 MiB | 32 KB |
-| `--agents 17` | 自動均衡2段ツリー (`[5,6,6] -> 3 -> 1`) | 17 | 58.14M相当 | 13.05 MiB | 68 KB |
-| `--mode 12x5` | 明示2段階層 (`12クラスタ × 5個体`) | 60 | 205.21M相当 | 13.05 MiB | 240 KB |
-| `--agents 100` | 自動均衡3段ツリー (`100 -> 13 -> 2 -> 1`) | 100 | 342.02M相当 | 13.05 MiB | 400 KB |
-| `--agents 512` | 自動均衡3段ツリー (`512 -> 64 -> 8 -> 1`) | 512 | **1.75B相当** | **13.05 MiB** | **2.00 MiB** |
+## 2. 凍結 `summerAIO/minidora` の実測物理特性と外骨格の対応
 
-## 2. 任意個体数 $N$ を可能にする4つの数学的機構
+| 凍結 `minidora` の物理特性（実測値） | 素のSwarmで起きる問題 | v0.3.0 外骨格（Exoskeleton）の解決機構 |
+| :--- | :--- | :--- |
+| 各層の減衰中央値 $a_d \in [0.156, 0.260]$、`a_d >= 0.95` は全1,024次元中 **25次元**（`8+6+6+5`）のみ | `Fact → Query` 順ではクエリ通過中に短期250次元が $0.25^{18} \approx 10^{-11}$ に揮発 | **Query-First State Fork**：クエリを1回符号化して4KB状態を $N+1$ 分岐し、生成直前に事実スロットを直近注入 |
+| Byte-RGB 3チャネル独立埋め込み（`e0, e1, e2`） | `len % 3 != 0` の余り切り捨てによるUTF-8破損とチャネル位相ズレ | **RGB-3 Phase Lock**：`0..=2` 個の `0x20` パディングで全スロットを3B境界へ無損失整列 |
+| 非共有事実スロットに対する多数決合意 | 1コホートのみが正解事実を持つ場合、多数決で外れ値として $\mathcal{O}(1/N)$ に抑制 | **コホート2段階分離**：同一事実コホート内のみ $O(M \cdot E)$ コサイン中心性でノイズ除去し、異種コホート間は共鳴度スパース選択 |
+| アテンション（QKコピー機構）なし | 無制約生成では汎用会話の事前分布が勝ち、初見の数値・固有名詞が脱落 | **対照ラティス復号**：基準個体 $A_0$ のロジット減算 $\tilde{\ell}=(1+\lambda)\ell_{\text{swarm}}-\lambda\ell_0$ ＋ 主題アンカー ＋ 必須語彙カバレッジ保護 |
 
-### 2.1 線形時間 $O(N \cdot E)$ の厳密コサイン中心性合意（二乗ボトルネックの消滅）
-$M$ 個体の単位正規化最終隠れ状態 $u_i = H_i / \|H_i\|_2 \in \mathbb{R}^{256}$ に対する全ペア平均コサイン中心性は、内積の双線形性により以下の恒等式で **厳密に $O(M \cdot E)$ 時間** で計算できる。
+## 3. 5層アーキテクチャ詳細
 
-$$\text{cent}_i = \frac{1}{M} \sum_{j=0}^{M-1} \langle u_i, u_j \rangle = \left\langle u_i, \, \frac{1}{M} \sum_{j=0}^{M-1} u_j \right\rangle$$
-
-これにより $N = 100$ や $N = 1000$ のフラット合意（`--mode flat:1000`）であっても $O(N^2)$ の距離行列を一切作らず、完全にアテンションフリーかつ線形時間で外れ値（単一個体の文字化けや幻覚）を抑制できる。
-
-### 2.2 端数・素数でも孤立個体を作らない均衡木縮約（Balanced Ragged Tree Reduction）
-任意の整数 $N$ と最大ファンアウト $F$（既定 $F = 8$）に対し、グループ数 $G = \lceil N / F \rceil$ を定め、第 $g \in \{0, \dots, G-1\}$ クラスタの範囲を
-
-$$\text{start}_g = \left\lfloor \frac{g \cdot N}{G} \right\rfloor, \quad \text{end}_g = \left\lfloor \frac{(g + 1) \cdot N}{G} \right\rfloor$$
-
-で分割する。例えば素数 $N = 17, F = 8$ の場合、`chunks(8)` のような `[8, 8, 1]`（1個体だけ孤立して統計重みが歪む分割）にならず、自動的に **`[5, 6, 6]` → 上位3代表 → 全体合意1ベクトル** へと均等に縮約される。
-
-### 2.3 個体数不変の `RlConsensusMixer`（1つの0.13M重みで全 $N$ に対応）
-学習可能なRL合意ポリシー `RlConsensusMixer` の重みは `w_score` ($256$)、`w_gate` ($256 \times 256$)、`w_msg` ($256 \times 256$) のみで構成され、各個体のスコアと平均場との差分ゲートを個体単位に評価してサイズ $M$ のSoftmaxで正規化する。重みテンソル形状に個体数次元 $M$ が一切含まれないため、例えば $N=8$ で学習した `rl_mixer.safetensors` をそのまま再学習なしで $N=17$、$N=64$、$N=512$ の全階層に適用できる。
-
-### 2.4 コホート単位のアンカー＋多段階ノイズ探索（Neveremem 100トークン分配）
-Neverememエンジンが100トークン予算内で選出した $S$ 個の非共有スロットに対し、$N$ 個体を連続した均衡コホート $\text{slot}(i) = \lfloor i \cdot S / N \rfloor$ に割り当てる。
-- $N \le S$ の場合: 全記憶アイテムを $N$ スロットへラウンドロビン統合して取りこぼしを防ぐ。
-- $N > S$ の場合: 同じ記憶スロットを担当するコホート内の先頭個体（`rank == 0`）を **`noise = 0.0` の決定論的アンカー** とし、残りの兄弟個体の探索ノイズを `[0.6η, 1.4η]` に分散させることで、少数個体での安定性と多数個体での探索多様性を両立する。
+1. **Layer 1（`compile_from_injection` / `compile_from_raw_pack`）**
+   - Neveremem `depth: core` の話し方指定（例：`"丁寧な日本語で話す"`）を `StyleRegister`（`PoliteJa` / `PlainJa` / `English`）へ分離し、事実スロットへのメタ語彙混入を遮断。
+   - `[CURRENT]` / `[PAST]` の時間極性と `Intention`（`〜つもりだ` 等）を構造ロール `SlotRole` として保持したままメタラベルを100%剥離し、`pack_aligned_rgb3` で3バイト境界にロック。
+2. **Layer 2（Dual-Band State Resonance & `U4` Gate）**
+   - 起動時に `blks.{0..3}.la` から $\sigma(\text{la}_d) \ge \theta_{\text{slow}}$（既定 `0.95` → 25次元）の座標を抽出。
+   - 語彙アンカー一致度 $S_{\text{lex}}$、256次元ピクセル平均軌跡コサイン $\cos(\bar{h}_q, \bar{h}_k)$、25次元スロー状態コサイン $\cos(h_{\text{slow},q}, h_{\text{slow},k})$、および1ホップ共有エンティティ伝播から共鳴度 $R_k$ を算出し、根拠不足時は生成ステップ `0` で `U4` 棄権を返す。
+3. **Layer 3（Query-First State Fork & Arbitrary-$N$ Swarm）**
+   - `--agents N`（任意の自然数 $N = 1 \dots \infty$、素数 $N=17$ 等も端数孤立ゼロの均等コホート分割）および `--fanout F` / `--mode AxBxC` に対応。
+   - 同一コホート内のランク0個体を `noise = 0.0`（決定論アンカー）、兄弟個体を `0.6..1.4 * base_noise`（CUDA互換 Xorshift32 探索）で並列駆動（`std::thread::scope`）。
+4. **Layer 4（Contrastive Evidence-Lattice RGB Decoder）**
+   - 疑問詞前の主題プレフィックス抽出、行動意図 `Intention` と事実 `CurrentFact` の自然文統合、`StyleRegister::PoliteJa` に応じた丁寧体活用、および共通プレフィックスの状態チェックポイント再利用により高速・文字化けゼロ（UTF-8境界保証）で復号。
+5. **Layer 5（`MinidoraTuningProfile` & `babelea-minidora tune`）**
+   - 凍結 `model.safetensors` に対して、10個の決定論パラメータを JSON プロファイルとして外部注入可能とし、`babelea-minidora tune --qa bench.jsonl` の座標パターン探索で自動最適化する。
