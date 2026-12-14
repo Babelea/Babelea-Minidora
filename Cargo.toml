@@ -1,0 +1,14 @@
+[package]
+name = "babelea-minidora"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust Swarm Reader (1 / 3x8 / 3x8x8) pairing Babelea deterministic fact packs with summerAIO/minidora (PNRLM4ForByteRGB)."
+
+[dependencies]
+# Zero external crate dependencies (100% Rust std, mmap-ready safetensors + std::thread::scope parallel swarm).
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

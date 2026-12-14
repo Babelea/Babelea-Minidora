@@ -1,0 +1,10 @@
+/target
+*.safetensors
+*.bpack
+*.bmem
+*.bwal
+*.btomb
+*.bsrc
+__pycache__/
+*.pyc
+.DS_Store
