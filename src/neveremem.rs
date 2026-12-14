@@ -913,7 +913,7 @@ fn tokenize_search(text: &str) -> Vec<String> {
     let mut cjk_buf: Vec<char> = Vec::new();
 
     let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if buf.len() >= 2 {
+        if !buf.is_empty() {
             out.push(stem_en_lite(&buf.to_ascii_lowercase()));
         }
         buf.clear();
