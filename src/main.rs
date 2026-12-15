@@ -1,11 +1,12 @@
-//! `babelea-minidora` CLI (`v0.6.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
-//! Write-Time Deterministic `ingest` Memory Distiller, & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`)
-//! for 100% frozen `summerAIO/minidora` (`PNRLM4`).
+//! `babelea-minidora` CLI (`v0.7.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! Write-Time Deterministic `ingest` Memory/Codebase Distiller, Persistent `.bswarm` Stigmergy,
+//! & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora`.
 
 use babelea_minidora::babelea::{
     answer_babelea_pack_with_boost, answer_babelea_pack_with_profile, json_escape,
     load_queries_sidecar, parse_babelea_jsonl_line,
 };
+use babelea_minidora::code_ast::ingest_codebase_to_repo;
 use babelea_minidora::engram::{build_aligned_assistant_prompt_for_model, DEFAULT_COPY_BOOST};
 use babelea_minidora::exoskeleton::{
     load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
@@ -14,8 +15,9 @@ use babelea_minidora::neveremem::{
     apply_deterministic_decay, build_repository_index, ingest_raw_text_to_repo,
     inject_within_budget, load_memory_repo, IngestOptions, DEFAULT_NEVEREMEM_BUDGET,
 };
-use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, E, HD, MF, NH, NL, RK, V};
+use babelea_minidora::pnrlm4::{Pnrlm4Block, Pnrlm4Model, WeightBuf, E, HD, MF, NH, NL, RK, V};
 use babelea_minidora::safetensors::SafeTensors;
+use babelea_minidora::stigmergy::PersistentSwarmPod;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
 };
@@ -37,7 +39,9 @@ enum DecoderBackend {
 fn print_usage() {
     eprintln!(
         "Usage:
-  babelea-minidora ingest   --memory <repo_dir> (--text <text> | --file <path> | --stdin) [--today YYYY-MM-DD] [--subject auto|self|counterpart|world] [--core] [--pin]
+  babelea-minidora ingest     --memory <repo_dir> (--code <src_dir> | --text <text> | --file <path> | --stdin) [--today YYYY-MM-DD] [--subject auto|self|counterpart|world] [--core] [--pin]
+  babelea-minidora swarm-init --memory <repo_dir> --weights <model.safetensors> --out <pod.bswarm> [--agents N]
+  babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--memory <repo_dir> --remember <text>]
   babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
@@ -75,6 +79,10 @@ fn main() {
     let mut memory_dir: Option<PathBuf> = None;
     let mut queries_file: Option<PathBuf> = None;
     let mut input_file: Option<PathBuf> = None;
+    let mut code_path: Option<PathBuf> = None;
+    let mut swarm_pod_path: Option<PathBuf> = None;
+    let mut remember_text: Option<String> = None;
+    let mut max_waves: usize = 5;
     let mut ingest_text = String::new();
     let mut ingest_stdin = false;
     let mut ingest_subject: Option<String> = None;
@@ -134,6 +142,22 @@ fn main() {
             }
             "--file" | "-f" if i + 1 < args.len() => {
                 input_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--code" if i + 1 < args.len() => {
+                code_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--swarm" if i + 1 < args.len() => {
+                swarm_pod_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--remember" if i + 1 < args.len() => {
+                remember_text = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--waves" if i + 1 < args.len() => {
+                max_waves = args[i + 1].parse().unwrap_or(5).max(1);
                 i += 2;
             }
             "--stdin" => {
@@ -321,6 +345,23 @@ fn main() {
                 eprintln!("error: --memory <repo_dir> is required for ingest");
                 std::process::exit(1);
             });
+            if let Some(ref cp) = code_path {
+                let td = today.unwrap_or_else(|| "2026-12-15".to_string());
+                let rep = ingest_codebase_to_repo(&dir, cp, &td).unwrap_or_else(|e| {
+                    eprintln!("code ingest error: {e}");
+                    std::process::exit(1);
+                });
+                println!(
+                    "ingested codebase {} -> {} (files={}, symbols={}, call_edges={}, total_active={})",
+                    cp.display(),
+                    dir.display(),
+                    rep.files_scanned,
+                    rep.symbols_extracted,
+                    rep.call_edges_linked,
+                    rep.total_active_entries
+                );
+                return;
+            }
             let mut raw_body = ingest_text;
             if let Some(ref fpath) = input_file {
                 let fc = fs::read_to_string(fpath).unwrap_or_else(|e| {
@@ -486,6 +527,8 @@ fn main() {
     });
     let tensor_count = st.tensors.len();
     let total_params = st.total_params();
+    let dtype_summary = st.dtype_summary();
+    let disk_mib = (st.file_bytes as f64) / (1024.0 * 1024.0);
 
     let model = Pnrlm4Model::from_safetensors(&st).unwrap_or_else(|e| {
         eprintln!("invalid PNRLM4 weights: {e}");
@@ -496,13 +539,17 @@ fn main() {
     if sub == "inspect" {
         let slow = model.slow_channel_coords(profile.slow_decay_thresh);
         println!(
-            "file: {}\narchitecture: {}\ntensors: {}\ntotal_params: {} ({:.2} MiB F32 equiv, 100% frozen)\nagent_state: {} KiB/agent (O(1) incremental recurrent)\nslow_channels (a >= {:.2}): {}/1024 dims",
+            "file: {} ({:.2} MiB on-disk)\narchitecture: {}\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent F32 ({} KiB/agent in .bswarm FP16)\nslow_channels (a >= {:.2}): {}/1024 dims",
             w_path.display(),
+            disk_mib,
             model.arch_name(),
             tensor_count,
+            dtype_summary,
             total_params,
-            (total_params * 4) as f64 / (1024.0 * 1024.0),
+            (model.runtime_weight_bytes() as f64) / (1024.0 * 1024.0),
+            model.uses_native_f16(),
             model.state_bytes_per_agent() / 1024,
+            model.state_bytes_per_agent() / 2048,
             profile.slow_decay_thresh,
             slow.len()
         );
@@ -811,6 +858,94 @@ fn main() {
             }
             print!("{}", report.best_profile.to_json_pretty());
         }
+        "swarm-init" => {
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required for swarm-init");
+                std::process::exit(1);
+            });
+            let dest = out_path.or(swarm_pod_path).unwrap_or_else(|| {
+                eprintln!("error: --out <pod.bswarm> is required for swarm-init");
+                std::process::exit(1);
+            });
+            let t0 = Instant::now();
+            let pod = PersistentSwarmPod::build_from_repo(&model, &dir, n_agents).unwrap_or_else(|e| {
+                eprintln!("swarm-init error: {e}");
+                std::process::exit(1);
+            });
+            let bytes = pod.save_bswarm(&dest).unwrap_or_else(|e| {
+                eprintln!("failed to save .bswarm: {e}");
+                std::process::exit(1);
+            });
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "initialized {} persistent specialists ({}) -> {} ({:.1} KiB FP16 pod in {:.1}ms)",
+                pod.specialists.len(),
+                pod.arch_name,
+                dest.display(),
+                (bytes as f64) / 1024.0,
+                elapsed_ms
+            );
+            for sp in &pod.specialists {
+                println!(
+                    "  [agent {:2}] domain={:24} slots={}",
+                    sp.agent_id,
+                    sp.domain,
+                    sp.slots.len()
+                );
+            }
+        }
+        "swarm-ask" => {
+            let pod_file = swarm_pod_path.unwrap_or_else(|| {
+                eprintln!("error: --swarm <pod.bswarm> is required for swarm-ask");
+                std::process::exit(1);
+            });
+            if query.is_empty() {
+                eprintln!("error: --query <text> is required for swarm-ask");
+                std::process::exit(1);
+            }
+            let t0 = Instant::now();
+            let mut pod = PersistentSwarmPod::load_bswarm(&pod_file).unwrap_or_else(|e| {
+                eprintln!("failed to load {}: {e}", pod_file.display());
+                std::process::exit(1);
+            });
+            let pod_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(ref rem_txt) = remember_text {
+                let dir = memory_dir.unwrap_or_else(|| {
+                    eprintln!("error: --memory <repo_dir> is required with --remember");
+                    std::process::exit(1);
+                });
+                let td = today.as_deref().unwrap_or("2026-12-15");
+                let updated = pod
+                    .absorb_incremental_text(&model, &dir, rem_txt, td)
+                    .unwrap_or_else(|e| {
+                        eprintln!("incremental remember error: {e}");
+                        std::process::exit(1);
+                    });
+                if updated > 0 {
+                    let _ = pod.save_bswarm(&pod_file);
+                }
+            }
+
+            let t_q = Instant::now();
+            let res = pod.query_stigmergic(&engine, &profile, &query, max_waves, budget, &cfg);
+            let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+            let wave_summary: Vec<String> = res
+                .activated_agents
+                .iter()
+                .map(|a| format!("w{}:#{}({},e={:.3})", a.wave, a.agent_id, a.domain, a.gla_energy))
+                .collect();
+            eprintln!(
+                "[stigmergy specialists={} waves_fired={}/{} active={:?} blackboard={:?} pod_load={pod_load_ms:.1}ms exec={q_ms:.1}ms gated={}]",
+                pod.specialists.len(),
+                res.waves_fired,
+                max_waves,
+                wave_summary,
+                res.blackboard_symbols,
+                res.gated
+            );
+            println!("{}", res.answer);
+        }
         other => {
             eprintln!("unknown subcommand: {other}");
             print_usage();
@@ -848,12 +983,12 @@ fn dummy_pnrlm4_model() -> Pnrlm4Model {
             a: [0.5; E],
             n1: [1.0; E],
             n2: [1.0; E],
-            wi: vec![0.01 * sign; E * E],
-            wo: vec![0.01 * sign; E * E],
+            wi: WeightBuf::F32(vec![0.01 * sign; E * E]),
+            wo: WeightBuf::F32(vec![0.01 * sign; E * E]),
             u_kern: vec![0.05; NH * RK * HD],
             w_kern: vec![0.05; NH * RK * HD],
-            wgu: vec![0.01; 2 * MF * E],
-            wd: vec![0.01; E * MF],
+            wgu: WeightBuf::F32(vec![0.01; 2 * MF * E]),
+            wd: WeightBuf::F32(vec![0.01; E * MF]),
         });
     }
     let blocks: [Pnrlm4Block; NL] = blocks.try_into().expect("NL blocks");

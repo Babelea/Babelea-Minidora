@@ -27,7 +27,17 @@ def load_safetensors_numpy(path: str) -> dict[str, np.ndarray]:
         if k == "__metadata__":
             continue
         s, e = meta["data_offsets"]
-        out[k] = np.frombuffer(body[s:e], dtype=np.float32).reshape(meta["shape"]).copy()
+        dt = meta.get("dtype", "F32")
+        if dt == "F32":
+            arr = np.frombuffer(body[s:e], dtype="<f4").astype(np.float32)
+        elif dt == "F16":
+            arr = np.frombuffer(body[s:e], dtype="<f2").astype(np.float32)
+        elif dt == "BF16":
+            u16 = np.frombuffer(body[s:e], dtype="<u2").astype(np.uint32)
+            arr = (u16 << 16).view(np.float32)
+        else:
+            raise ValueError(f"unsupported dtype {dt} for {k}")
+        out[k] = arr.reshape(meta["shape"]).copy()
     return out
 
 

@@ -8,7 +8,7 @@
 //!   recurrent state per agent, avoiding upstream Python's $O(T^2)$ full-window recomputation).
 
 use crate::engram::ByteEngramCursor;
-use crate::safetensors::SafeTensors;
+use crate::safetensors::{f16_to_f32, SafeTensors};
 
 pub const E: usize = 256;
 pub const MF: usize = 768;
@@ -127,17 +127,54 @@ pub struct DualBandSignature {
     pub x_last: [f32; E],
 }
 
+/// Compact matrix storage supporting both `F32` (`4 B/elem`) and native `F16` (`2 B/elem`,
+/// decoded on-the-fly in registers via x86_64 `F16C + AVX2 + FMA`).
+#[derive(Clone, Debug)]
+pub enum WeightBuf {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
+impl WeightBuf {
+    pub fn from_st(st: &SafeTensors, name: &str, shape: &[usize]) -> Result<Self, String> {
+        if let Some(raw16) = st.get_raw_f16(name, shape)? {
+            Ok(Self::F16(raw16.to_vec()))
+        } else {
+            Ok(Self::F32(st.require(name, shape)?.to_vec()))
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len() * 4,
+            Self::F16(v) => v.len() * 2,
+        }
+    }
+
+    pub fn is_f16(&self) -> bool {
+        matches!(self, Self::F16(_))
+    }
+
+    #[inline]
+    pub fn matvec(&self, rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::F32(w) => matvec(w, rows, cols, x, out),
+            Self::F16(w16) => matvec_f16(w16, rows, cols, x, out),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Pnrlm4Block {
-    pub a: [f32; E],      // sigmoid(la)
-    pub n1: [f32; E],     // RMSNorm 1
-    pub n2: [f32; E],     // RMSNorm 2
-    pub wi: Vec<f32>,     // (256, 256)
-    pub wo: Vec<f32>,     // (256, 256)
-    pub u_kern: Vec<f32>, // (8, 4, 32)
-    pub w_kern: Vec<f32>, // (8, 4, 32)
-    pub wgu: Vec<f32>,    // (1536, 256)
-    pub wd: Vec<f32>,     // (256, 768)
+    pub a: [f32; E],       // sigmoid(la)
+    pub n1: [f32; E],      // RMSNorm 1
+    pub n2: [f32; E],      // RMSNorm 2
+    pub wi: WeightBuf,     // (256, 256) F16 or F32
+    pub wo: WeightBuf,     // (256, 256) F16 or F32
+    pub u_kern: Vec<f32>,  // (8, 4, 32)
+    pub w_kern: Vec<f32>,  // (8, 4, 32)
+    pub wgu: WeightBuf,    // (1536, 256) F16 or F32
+    pub wd: WeightBuf,     // (256, 768) F16 or F32
 }
 
 #[derive(Debug)]
@@ -146,23 +183,23 @@ pub struct GlaAdapterBlock {
     pub norm_conv_b: [f32; E],
     pub conv_w: Vec<f32>, // (256, 7) flattened from (256, 1, 7)
     pub conv_b: [f32; E],
-    pub conv_gate_w: Vec<f32>, // (256, 256)
+    pub conv_gate_w: WeightBuf, // (256, 256)
     pub conv_gate_b: [f32; E],
 
     pub norm_mix_w: [f32; E],
     pub norm_mix_b: [f32; E],
-    pub qkvg_w: Vec<f32>,       // (1024, 256)
+    pub qkvg_w: WeightBuf,      // (1024, 256)
     pub decay_proj_w: Vec<f32>, // (8, 256)
     pub decay_proj_b: [f32; NH],
-    pub proj_w: Vec<f32>, // (256, 256)
+    pub proj_w: WeightBuf, // (256, 256)
 
     pub norm_mlp_w: [f32; E],
     pub norm_mlp_b: [f32; E],
-    pub w_gate_w: Vec<f32>, // (1024, 256)
-    pub w_gate_b: Vec<f32>, // (1024)
-    pub w_up_w: Vec<f32>,   // (1024, 256)
-    pub w_up_b: Vec<f32>,   // (1024)
-    pub w_down_w: Vec<f32>, // (256, 1024)
+    pub w_gate_w: WeightBuf, // (1024, 256)
+    pub w_gate_b: Vec<f32>,  // (1024)
+    pub w_up_w: WeightBuf,   // (1024, 256)
+    pub w_up_b: Vec<f32>,    // (1024)
+    pub w_down_w: WeightBuf, // (256, 1024)
     pub w_down_b: [f32; E],
 }
 
@@ -219,12 +256,12 @@ impl Pnrlm4Model {
                 a,
                 n1: to_arr_256(st.require(&format!("blks.{l}.n1"), &[E])?),
                 n2: to_arr_256(st.require(&format!("blks.{l}.n2"), &[E])?),
-                wi: st.require(&format!("blks.{l}.wi"), &[E, E])?.to_vec(),
-                wo: st.require(&format!("blks.{l}.wo"), &[E, E])?.to_vec(),
+                wi: WeightBuf::from_st(st, &format!("blks.{l}.wi"), &[E, E])?,
+                wo: WeightBuf::from_st(st, &format!("blks.{l}.wo"), &[E, E])?,
                 u_kern: st.require(&format!("blks.{l}.U"), &[NH, RK, HD])?.to_vec(),
                 w_kern: st.require(&format!("blks.{l}.W"), &[NH, RK, HD])?.to_vec(),
-                wgu: st.require(&format!("blks.{l}.wgu"), &[2 * MF, E])?.to_vec(),
-                wd: st.require(&format!("blks.{l}.wd"), &[E, MF])?.to_vec(),
+                wgu: WeightBuf::from_st(st, &format!("blks.{l}.wgu"), &[2 * MF, E])?,
+                wd: WeightBuf::from_st(st, &format!("blks.{l}.wd"), &[E, MF])?,
             });
         }
         let blocks: [Pnrlm4Block; NL] = blocks_vec
@@ -271,39 +308,27 @@ impl Pnrlm4Model {
                         .require(&format!("{p}.conv.conv.weight"), &[E, 1, AF_CONV_K])?
                         .to_vec(),
                     conv_b: to_arr_256(st.require(&format!("{p}.conv.conv.bias"), &[E])?),
-                    conv_gate_w: st
-                        .require(&format!("{p}.conv_gate.weight"), &[E, E])?
-                        .to_vec(),
+                    conv_gate_w: WeightBuf::from_st(st, &format!("{p}.conv_gate.weight"), &[E, E])?,
                     conv_gate_b: to_arr_256(st.require(&format!("{p}.conv_gate.bias"), &[E])?),
                     norm_mix_w: to_arr_256(st.require(&format!("{p}.norm_mix.weight"), &[E])?),
                     norm_mix_b: to_arr_256(st.require(&format!("{p}.norm_mix.bias"), &[E])?),
-                    qkvg_w: st
-                        .require(&format!("{p}.mixer.qkvg.weight"), &[4 * E, E])?
-                        .to_vec(),
+                    qkvg_w: WeightBuf::from_st(st, &format!("{p}.mixer.qkvg.weight"), &[4 * E, E])?,
                     decay_proj_w: st
                         .require(&format!("{p}.mixer.decay_proj.weight"), &[NH, E])?
                         .to_vec(),
                     decay_proj_b,
-                    proj_w: st
-                        .require(&format!("{p}.mixer.proj.weight"), &[E, E])?
-                        .to_vec(),
+                    proj_w: WeightBuf::from_st(st, &format!("{p}.mixer.proj.weight"), &[E, E])?,
                     norm_mlp_w: to_arr_256(st.require(&format!("{p}.norm_mlp.weight"), &[E])?),
                     norm_mlp_b: to_arr_256(st.require(&format!("{p}.norm_mlp.bias"), &[E])?),
-                    w_gate_w: st
-                        .require(&format!("{p}.w_gate.weight"), &[AF_MLP, E])?
-                        .to_vec(),
+                    w_gate_w: WeightBuf::from_st(st, &format!("{p}.w_gate.weight"), &[AF_MLP, E])?,
                     w_gate_b: st
                         .require(&format!("{p}.w_gate.bias"), &[AF_MLP])?
                         .to_vec(),
-                    w_up_w: st
-                        .require(&format!("{p}.w_up.weight"), &[AF_MLP, E])?
-                        .to_vec(),
+                    w_up_w: WeightBuf::from_st(st, &format!("{p}.w_up.weight"), &[AF_MLP, E])?,
                     w_up_b: st
                         .require(&format!("{p}.w_up.bias"), &[AF_MLP])?
                         .to_vec(),
-                    w_down_w: st
-                        .require(&format!("{p}.w_down.weight"), &[E, AF_MLP])?
-                        .to_vec(),
+                    w_down_w: WeightBuf::from_st(st, &format!("{p}.w_down.weight"), &[E, AF_MLP])?,
                     w_down_b: to_arr_256(st.require(&format!("{p}.w_down.bias"), &[E])?),
                 });
             }
@@ -368,6 +393,143 @@ impl Pnrlm4Model {
         } else {
             base
         }
+    }
+
+    pub fn uses_native_f16(&self) -> bool {
+        self.blocks[0].wi.is_f16()
+            || self
+                .gla_adapter
+                .as_ref()
+                .and_then(|g| g.blocks.first())
+                .map_or(false, |b| b.qkvg_w.is_f16())
+    }
+
+    pub fn runtime_weight_bytes(&self) -> usize {
+        let fixed_f32_elems = (V * E * 3) + E + (V * E * 5) + (V * 3);
+        let mut base_bytes = fixed_f32_elems * 4;
+        for blk in &self.blocks {
+            base_bytes += (E * 3 + NH * RK * HD * 2) * 4;
+            base_bytes += blk.wi.byte_len()
+                + blk.wo.byte_len()
+                + blk.wgu.byte_len()
+                + blk.wd.byte_len();
+        }
+        if let Some(ref gla) = self.gla_adapter {
+            let mut af_bytes = (gla.router_logits.len() + E * 2) * 4;
+            for b in &gla.blocks {
+                af_bytes += (E * 2 + E * AF_CONV_K + E + E + E * 2 + NH * E + NH + E * 2 + AF_MLP * 2 + E) * 4;
+                af_bytes += b.conv_gate_w.byte_len()
+                    + b.qkvg_w.byte_len()
+                    + b.proj_w.byte_len()
+                    + b.w_gate_w.byte_len()
+                    + b.w_up_w.byte_len()
+                    + b.w_down_w.byte_len();
+            }
+            base_bytes + af_bytes
+        } else {
+            base_bytes
+        }
+    }
+
+    pub fn compute_null_probe_trajectory(&self, query_pixels: &[[u8; 3]]) -> Vec<[f32; E]> {
+        let cap = query_pixels.len().min(12);
+        let mut st_null = AgentState::new();
+        let mut out = Vec::with_capacity(cap);
+        for &px in &query_pixels[..cap] {
+            let xn = self.step_pixel_unscaled(px, &mut st_null, 0.0, 1, 0);
+            out.push(self.apply_final_norm(&xn));
+        }
+        out
+    }
+
+    pub fn probe_gla_associative_energy(
+        &self,
+        query_pixels: &[[u8; 3]],
+        persistent_state: &AgentState,
+    ) -> (f32, [f32; E]) {
+        let null_traj = self.compute_null_probe_trajectory(query_pixels);
+        self.probe_gla_associative_energy_with_null(query_pixels, &null_traj, persistent_state)
+    }
+
+    pub fn probe_gla_associative_energy_with_null(
+        &self,
+        query_pixels: &[[u8; 3]],
+        null_traj: &[[f32; E]],
+        persistent_state: &AgentState,
+    ) -> (f32, [f32; E]) {
+        let cap = query_pixels.len().min(null_traj.len()).min(12);
+        if cap == 0 {
+            return (0.0, [0.0; E]);
+        }
+        let probe_px = &query_pixels[..cap];
+        let mut st_fork = persistent_state.clone();
+        let mut base_only_st = AgentState {
+            layers: persistent_state.layers,
+            gla: None,
+        };
+
+        let mut gla_readout_energy = 0.0f32;
+        let mut gla_probes = 0usize;
+        let mut last_h_fork = [0.0f32; E];
+        let mut shift_acc = 0.0f32;
+
+        for (step_i, &px) in probe_px.iter().enumerate() {
+            if let (Some(ref gla_cfg), Some(ref persist_gla)) = (&self.gla_adapter, &persistent_state.gla) {
+                let x_base = self.forward_hidden_opts(
+                    self.embed_pixel(px),
+                    &mut base_only_st,
+                    0.0,
+                    1,
+                    0,
+                    true,
+                    false,
+                );
+                let mut h0 = [0.0f32; E];
+                rms_norm_256(&x_base, &self.nf, &mut h0);
+                let b0 = &gla_cfg.blocks[0];
+                let mut ln_m = [0.0f32; E];
+                layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
+                let mut qkvg = [0.0f32; 4 * E];
+                b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
+                let s_l0 = &persist_gla.blocks[0].s_mat;
+                for hd in 0..NH {
+                    let off = hd * HD;
+                    let mut q_h = [0.0f32; HD];
+                    for i in 0..HD {
+                        q_h[i] = silu(qkvg[off + i]);
+                    }
+                    let mut out_sq = 0.0f32;
+                    for j in 0..HD {
+                        let mut acc = 0.0f32;
+                        for i in 0..HD {
+                            acc += q_h[i] * s_l0[hd][i * HD + j];
+                        }
+                        out_sq += acc * acc;
+                    }
+                    gla_readout_energy += (out_sq / (HD as f32)).sqrt();
+                    gla_probes += 1;
+                }
+            }
+
+            let xf = self.step_pixel_unscaled(px, &mut st_fork, 0.0, 1, 0);
+            let hf = self.apply_final_norm(&xf);
+            let hn = &null_traj[step_i];
+            let mut d_sq = 0.0f32;
+            for d in 0..E {
+                let diff = hf[d] - hn[d];
+                d_sq += diff * diff;
+            }
+            shift_acc += (d_sq / (E as f32)).sqrt();
+            last_h_fork = hf;
+        }
+
+        let mean_shift = shift_acc / (cap as f32);
+        let energy = if gla_probes > 0 {
+            0.65 * (gla_readout_energy / (gla_probes as f32)) + 0.35 * mean_shift
+        } else {
+            mean_shift
+        };
+        (energy, last_h_fork)
     }
 
     pub fn state_bytes_per_agent(&self) -> usize {
@@ -448,7 +610,7 @@ impl Pnrlm4Model {
 
         for (l_idx, blk) in self.blocks.iter().enumerate() {
             rms_norm_256(&x, &blk.n1, &mut normed);
-            matvec(&blk.wi, E, E, &normed, &mut u);
+            blk.wi.matvec(E, E, &normed, &mut u);
 
             let h = &mut state.layers[l_idx];
             let layer_seed = seed.wrapping_add((l_idx as u64) * 1009);
@@ -490,17 +652,17 @@ impl Pnrlm4Model {
                 break;
             }
 
-            matvec(&blk.wo, E, E, h, &mut wo_out);
+            blk.wo.matvec(E, E, h, &mut wo_out);
             for d in 0..E {
                 x[d] += wo_out[d];
             }
 
             rms_norm_256(&x, &blk.n2, &mut normed);
-            matvec(&blk.wgu, 2 * MF, E, &normed, &mut gv);
+            blk.wgu.matvec(2 * MF, E, &normed, &mut gv);
             for m in 0..MF {
                 swiglu[m] = silu(gv[m]) * gv[MF + m];
             }
-            matvec(&blk.wd, E, MF, &swiglu, &mut mlp_out);
+            blk.wd.matvec(E, MF, &swiglu, &mut mlp_out);
             for d in 0..E {
                 x[d] += mlp_out[d];
             }
@@ -540,7 +702,7 @@ impl Pnrlm4Model {
 
             // 1. LayerNorm + Causal Depthwise Conv1d(k=7) + Sigmoid Gate
             layer_norm_256(&h_cur, &af_blk.norm_conv_w, &af_blk.norm_conv_b, &mut ln_buf);
-            matvec(&af_blk.conv_gate_w, E, E, &ln_buf, &mut gate_256);
+            af_blk.conv_gate_w.matvec(E, E, &ln_buf, &mut gate_256);
             for d in 0..E {
                 let cw = &af_blk.conv_w[d * AF_CONV_K..(d + 1) * AF_CONV_K];
                 let mut c_acc = af_blk.conv_b[d];
@@ -556,7 +718,7 @@ impl Pnrlm4Model {
 
             // 2. LayerNorm + 8-Head Gated Linear Attention (Matrix KV Fast-Weight Update)
             layer_norm_256(&h_cur, &af_blk.norm_mix_w, &af_blk.norm_mix_b, &mut ln_buf);
-            matvec(&af_blk.qkvg_w, 4 * E, E, &ln_buf, &mut qkvg);
+            af_blk.qkvg_w.matvec(4 * E, E, &ln_buf, &mut qkvg);
             matvec(&af_blk.decay_proj_w, NH, E, &ln_buf, &mut decay_lg);
 
             for d in 0..E {
@@ -581,7 +743,7 @@ impl Pnrlm4Model {
             for d in 0..E {
                 mix_out[d] *= silu(g_slice[d]);
             }
-            matvec(&af_blk.proj_w, E, E, &mix_out, &mut proj_out);
+            af_blk.proj_w.matvec(E, E, &mix_out, &mut proj_out);
             for d in 0..E {
                 h_cur[d] += proj_out[d];
             }
@@ -594,12 +756,12 @@ impl Pnrlm4Model {
 
             // 3. LayerNorm + SwiGLU FFN (256 -> 1024 -> 256)
             layer_norm_256(&h_cur, &af_blk.norm_mlp_w, &af_blk.norm_mlp_b, &mut ln_buf);
-            matvec(&af_blk.w_gate_w, AF_MLP, E, &ln_buf, &mut ffn_gate);
-            matvec(&af_blk.w_up_w, AF_MLP, E, &ln_buf, &mut ffn_up);
+            af_blk.w_gate_w.matvec(AF_MLP, E, &ln_buf, &mut ffn_gate);
+            af_blk.w_up_w.matvec(AF_MLP, E, &ln_buf, &mut ffn_up);
             for m in 0..AF_MLP {
                 ffn_gate[m] = silu(ffn_gate[m] + af_blk.w_gate_b[m]) * (ffn_up[m] + af_blk.w_up_b[m]);
             }
-            matvec(&af_blk.w_down_w, E, AF_MLP, &ffn_gate, &mut proj_out);
+            af_blk.w_down_w.matvec(E, AF_MLP, &ffn_gate, &mut proj_out);
             let rw = gla.router_weights[l_af];
             for d in 0..E {
                 h_cur[d] += proj_out[d] + af_blk.w_down_b[d];
@@ -1273,6 +1435,108 @@ fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     matvec_scalar(w, rows, cols, x, out);
 }
 
+
+#[inline]
+fn matvec_f16_scalar(w16: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(w16.len(), rows * cols);
+    for r in 0..rows {
+        let row = &w16[r * cols..(r + 1) * cols];
+        let mut acc = 0.0f32;
+        for c in 0..cols {
+            acc += f16_to_f32(row[c]) * x[c];
+        }
+        out[r] = acc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn matvec_f16_avx2(w16: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let w_ptr = w16.as_ptr();
+    let x_ptr = x.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let simd_end = (cols / 8) * 8;
+
+    let mut r = 0usize;
+    while r + 4 <= rows {
+        let r0 = w_ptr.add(r * cols);
+        let r1 = w_ptr.add((r + 1) * cols);
+        let r2 = w_ptr.add((r + 2) * cols);
+        let r3 = w_ptr.add((r + 3) * cols);
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+
+        let mut c = 0usize;
+        while c < simd_end {
+            let vx = _mm256_loadu_ps(x_ptr.add(c));
+            let w0 = _mm256_cvtph_ps(_mm_loadu_si128(r0.add(c) as *const __m128i));
+            let w1 = _mm256_cvtph_ps(_mm_loadu_si128(r1.add(c) as *const __m128i));
+            let w2 = _mm256_cvtph_ps(_mm_loadu_si128(r2.add(c) as *const __m128i));
+            let w3 = _mm256_cvtph_ps(_mm_loadu_si128(r3.add(c) as *const __m128i));
+            acc0 = _mm256_fmadd_ps(w0, vx, acc0);
+            acc1 = _mm256_fmadd_ps(w1, vx, acc1);
+            acc2 = _mm256_fmadd_ps(w2, vx, acc2);
+            acc3 = _mm256_fmadd_ps(w3, vx, acc3);
+            c += 8;
+        }
+
+        let mut s0 = hsum256_ps(acc0);
+        let mut s1 = hsum256_ps(acc1);
+        let mut s2 = hsum256_ps(acc2);
+        let mut s3 = hsum256_ps(acc3);
+        while c < cols {
+            let xv = *x_ptr.add(c);
+            s0 += f16_to_f32(*r0.add(c)) * xv;
+            s1 += f16_to_f32(*r1.add(c)) * xv;
+            s2 += f16_to_f32(*r2.add(c)) * xv;
+            s3 += f16_to_f32(*r3.add(c)) * xv;
+            c += 1;
+        }
+        *out_ptr.add(r) = s0;
+        *out_ptr.add(r + 1) = s1;
+        *out_ptr.add(r + 2) = s2;
+        *out_ptr.add(r + 3) = s3;
+        r += 4;
+    }
+
+    while r < rows {
+        let rp = w_ptr.add(r * cols);
+        let mut acc = _mm256_setzero_ps();
+        let mut c = 0usize;
+        while c < simd_end {
+            let vx = _mm256_loadu_ps(x_ptr.add(c));
+            let vw = _mm256_cvtph_ps(_mm_loadu_si128(rp.add(c) as *const __m128i));
+            acc = _mm256_fmadd_ps(vw, vx, acc);
+            c += 8;
+        }
+        let mut s = hsum256_ps(acc);
+        while c < cols {
+            s += f16_to_f32(*rp.add(c)) * *x_ptr.add(c);
+            c += 1;
+        }
+        *out_ptr.add(r) = s;
+        r += 1;
+    }
+}
+
+#[inline]
+pub fn matvec_f16(w16: &[u16], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(w16.len(), rows * cols);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        unsafe { matvec_f16_avx2(w16, rows, cols, x, out) };
+        return;
+    }
+    matvec_f16_scalar(w16, rows, cols, x, out);
+}
+
 #[inline]
 fn matvec_bias(w: &[f32], rows: usize, cols: usize, x: &[f32], bias: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), rows * cols);
@@ -1460,12 +1724,12 @@ mod tests {
                 a: [0.5; E],
                 n1: [1.0; E],
                 n2: [1.0; E],
-                wi: weights(E * E),
-                wo: weights(E * E),
+                wi: WeightBuf::F32(weights(E * E)),
+                wo: WeightBuf::F32(weights(E * E)),
                 u_kern: weights(NH * RK * HD),
                 w_kern: weights(NH * RK * HD),
-                wgu: weights(2 * MF * E),
-                wd: weights(E * MF),
+                wgu: WeightBuf::F32(weights(2 * MF * E)),
+                wd: WeightBuf::F32(weights(E * MF)),
             }),
             nf: [1.0; E],
             gla_adapter: None,
@@ -1490,21 +1754,21 @@ mod tests {
                 norm_conv_b: [0.01; E],
                 conv_w: weights(E * AF_CONV_K),
                 conv_b: [0.005; E],
-                conv_gate_w: weights(E * E),
+                conv_gate_w: WeightBuf::F32(weights(E * E)),
                 conv_gate_b: [0.1; E],
                 norm_mix_w: [1.0; E],
                 norm_mix_b: [-0.01; E],
-                qkvg_w: weights(4 * E * E),
+                qkvg_w: WeightBuf::F32(weights(4 * E * E)),
                 decay_proj_w: weights(NH * E),
                 decay_proj_b: [0.02; NH],
-                proj_w: weights(E * E),
+                proj_w: WeightBuf::F32(weights(E * E)),
                 norm_mlp_w: [1.0; E],
                 norm_mlp_b: [0.0; E],
-                w_gate_w: weights(AF_MLP * E),
+                w_gate_w: WeightBuf::F32(weights(AF_MLP * E)),
                 w_gate_b: weights(AF_MLP),
-                w_up_w: weights(AF_MLP * E),
+                w_up_w: WeightBuf::F32(weights(AF_MLP * E)),
                 w_up_b: weights(AF_MLP),
-                w_down_w: weights(E * AF_MLP),
+                w_down_w: WeightBuf::F32(weights(E * AF_MLP)),
                 w_down_b: [0.002; E],
             })
             .collect();
@@ -1658,5 +1922,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_matvec_f16_matches_scalar_and_gla_probe_readonly() {
+        use crate::safetensors::f32_slice_to_f16;
+        for &(rows, cols) in &[(1, 256), (7, 137), (256, 256), (512, 256)] {
+            let w_f32 = deterministic_vec(rows * cols, 31 + rows as u32);
+            let w_f16 = f32_slice_to_f16(&w_f32);
+            let x = deterministic_vec(cols, 53 + cols as u32);
+            let mut out_s = vec![0.0f32; rows];
+            let mut out_d = vec![0.0f32; rows];
+            matvec_f16_scalar(&w_f16, rows, cols, &x, &mut out_s);
+            matvec_f16(&w_f16, rows, cols, &x, &mut out_d);
+            for r in 0..rows {
+                let tol = 1e-4 * out_s[r].abs().max(1.0);
+                assert!(
+                    (out_s[r] - out_d[r]).abs() <= tol,
+                    "matvec_f16 mismatch ({rows}x{cols}) row {r}: {} vs {}",
+                    out_s[r],
+                    out_d[r]
+                );
+            }
+        }
+
+        let gla_m = test_gla_model();
+        let mut st = AgentState::new();
+        let mem_px = pack_aligned_rgb3("pub fn gla_head_step_avx2(s_head: &mut [f32; 1024])");
+        gla_m.encode_pixels_unscaled(&mem_px, &mut st, 0.0, 1, 0);
+        let snap = st.gla.as_ref().unwrap().blocks[0].s_mat[0];
+        let q_px = pack_aligned_rgb3("gla_head_step_avx2");
+        let (e_populated, _) = gla_m.probe_gla_associative_energy(&q_px, &st);
+        let (e_empty, _) = gla_m.probe_gla_associative_energy(&q_px, &AgentState::new());
+        assert!(e_populated > 0.0);
+        assert_eq!(e_empty, 0.0);
+        assert_eq!(
+            st.gla.as_ref().unwrap().blocks[0].s_mat[0].map(f32::to_bits),
+            snap.map(f32::to_bits),
+            "probe_gla_associative_energy must not mutate persistent AgentState"
+        );
     }
 }

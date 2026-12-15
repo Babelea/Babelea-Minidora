@@ -1,15 +1,17 @@
-//! `babelea-minidora` (`v0.6.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! `babelea-minidora` (`v0.7.0`): Zero-dependency Rust Minidora-dedicated deterministic
 //! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
 
 pub mod babelea;
+pub mod code_ast;
 pub mod engram;
 pub mod exoskeleton;
 pub mod neveremem;
 pub mod pnrlm4;
 pub mod reasoning;
 pub mod safetensors;
+pub mod stigmergy;
 pub mod swarm;
 
 #[cfg(test)]
@@ -28,7 +30,7 @@ mod tests {
     };
     use super::pnrlm4::{
         align_utf8_rgb3, decode_valid_utf8_prefix, pack_aligned_rgb3, pack_utf8_to_pixels,
-        rms_norm_256, Pnrlm4Block, Pnrlm4Model, XorShift64, E, HD, MF, NH, NL, RK, V,
+        rms_norm_256, Pnrlm4Block, Pnrlm4Model, WeightBuf, XorShift64, E, HD, MF, NH, NL, RK, V,
     };
     use super::safetensors::SafeTensors;
     use super::swarm::{
@@ -49,12 +51,12 @@ mod tests {
                 a,
                 n1: [1.0; E],
                 n2: [1.0; E],
-                wi: vec![0.01; E * E],
-                wo: vec![0.01; E * E],
+                wi: WeightBuf::F32(vec![0.01; E * E]),
+                wo: WeightBuf::F32(vec![0.01; E * E]),
                 u_kern: vec![0.01; NH * RK * HD],
                 w_kern: vec![0.01; NH * RK * HD],
-                wgu: vec![0.01; 2 * MF * E],
-                wd: vec![0.01; E * MF],
+                wgu: WeightBuf::F32(vec![0.01; 2 * MF * E]),
+                wd: WeightBuf::F32(vec![0.01; E * MF]),
             });
         }
         Pnrlm4Model {
@@ -577,21 +579,21 @@ depth: surface
                 norm_conv_b: [0.0; E],
                 conv_w: vec![0.01; E * AF_CONV_K],
                 conv_b: [0.0; E],
-                conv_gate_w: vec![0.01; E * E],
+                conv_gate_w: WeightBuf::F32(vec![0.01; E * E]),
                 conv_gate_b: [0.0; E],
                 norm_mix_w: [1.0; E],
                 norm_mix_b: [0.0; E],
-                qkvg_w: vec![0.01; 4 * E * E],
+                qkvg_w: WeightBuf::F32(vec![0.01; 4 * E * E]),
                 decay_proj_w: vec![0.01; NH * E],
                 decay_proj_b: [0.0; NH],
-                proj_w: vec![0.01; E * E],
+                proj_w: WeightBuf::F32(vec![0.01; E * E]),
                 norm_mlp_w: [1.0; E],
                 norm_mlp_b: [0.0; E],
-                w_gate_w: vec![0.01; AF_MLP * E],
+                w_gate_w: WeightBuf::F32(vec![0.01; AF_MLP * E]),
                 w_gate_b: vec![0.0; AF_MLP],
-                w_up_w: vec![0.01; AF_MLP * E],
+                w_up_w: WeightBuf::F32(vec![0.01; AF_MLP * E]),
                 w_up_b: vec![0.0; AF_MLP],
-                w_down_w: vec![0.01; E * AF_MLP],
+                w_down_w: WeightBuf::F32(vec![0.01; E * AF_MLP]),
                 w_down_b: [0.0; E],
             })
             .collect();

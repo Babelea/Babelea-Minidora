@@ -1256,7 +1256,8 @@ fn build_candidate_lattice(
                 mh_anchors.push(a);
             }
         }
-        push_cand(ch.synthesized_text, mh_anchors, top_res, 0.92);
+        let hop1_res = slots.get(ch.hop1_idx).map_or(top_res, |s| s.resonance);
+        push_cand(ch.synthesized_text, mh_anchors, hop1_res, 0.92);
     }
 
     // Zero-training Submodular Coordinated Multi-Clause Synthesis (`AとB` / `A and B`)

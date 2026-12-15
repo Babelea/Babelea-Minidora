@@ -1,0 +1,16 @@
+{"id":"sig-01","category":"sig","query":"`GlaLayerState` のフィールド構造は？","must_contain":["pnrlm4.rs","conv_hist","s_mat"],"abstain":false}
+{"id":"sig-02","category":"sig","query":"`WeightBuf` はどこで定義されていますか？","must_contain":["pnrlm4.rs","F32","F16"],"abstain":false}
+{"id":"sig-03","category":"sig","query":"`StorageDtype` のバリアント構成は？","must_contain":["safetensors.rs","F32","F16","BF16"],"abstain":false}
+{"id":"sig-04","category":"sig","query":"`PersistentSwarmPod` のフィールド構成は？","must_contain":["stigmergy.rs","arch_name","core_fused","specialists"],"abstain":false}
+{"id":"callee-01","category":"callee","query":"`PersistentSwarmPod::query_stigmergic` が呼び出す関数はどのファイルで定義されていますか？","must_contain":["stigmergy.rs","exoskeleton.rs","neveremem.rs","answer_injection"],"abstain":false}
+{"id":"callee-02","category":"callee","query":"`Pnrlm4Model::from_safetensors` が呼び出す関数はどのファイルで定義されていますか？","must_contain":["pnrlm4.rs","safetensors.rs","from_st"],"abstain":false}
+{"id":"callee-03","category":"callee","query":"`MinidoraExoskeleton::execute_compiled` が呼び出す関数はどのファイルで定義されていますか？","must_contain":["exoskeleton.rs","reasoning.rs","compute_whitened_span_maxsim"],"abstain":false}
+{"id":"callee-04","category":"callee","query":"`ingest_codebase_to_repo` が呼び出す関数はどのファイルで定義されていますか？","must_contain":["code_ast.rs","neveremem.rs","serialize_entry_markdown"],"abstain":false}
+{"id":"chain-01","category":"chain","query":"`PersistentSwarmPod::query_stigmergic` から `gla_head_step` までの呼び出し経路は？","must_contain":["stigmergy.rs","probe_specialist_energies","pnrlm4.rs","forward_hidden_opts","gla_head_step"],"abstain":false}
+{"id":"chain-02","category":"chain","query":"`MinidoraExoskeleton::answer_injection` から `matvec_f16` までの呼び出し経路は？","must_contain":["exoskeleton.rs","execute_compiled","pnrlm4.rs","WeightBuf::matvec","matvec_f16"],"abstain":false}
+{"id":"chain-03","category":"chain","query":"`PersistentSwarmPod::absorb_incremental_text` から `serialize_entry_markdown` までの呼び出し経路は？","must_contain":["stigmergy.rs","ingest_raw_text_to_repo","neveremem.rs","serialize_entry_markdown"],"abstain":false}
+{"id":"chain-04","category":"chain","query":"`MinidoraExoskeleton::answer_injection` から `katakana_to_consonant_skeleton` までの呼び出し経路は？","must_contain":["exoskeleton.rs","execute_compiled","reasoning.rs","extract_phonetic_tokens","katakana_to_consonant_skeleton"],"abstain":false}
+{"id":"u4-01","category":"u4","query":"`phantom_cuda_flash_attn` の実装はどこですか？","must_contain":[],"abstain":true}
+{"id":"u4-02","category":"u4","query":"`TokioRuntime::spawn_async_worker` はどのファイルを呼び出しますか？","must_contain":[],"abstain":true}
+{"id":"u4-03","category":"u4","query":"`QuantizedInt4Tensor::dequant_avx512` のシグネチャは？","must_contain":[],"abstain":true}
+{"id":"u4-04","category":"u4","query":"`SqliteConnection::open_wal` から `gla_head_step` までの呼び出し経路は？","must_contain":[],"abstain":true}

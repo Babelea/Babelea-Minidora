@@ -462,6 +462,7 @@ pub struct MultiHopChain {
     pub hop1_idx: usize,
     pub mid_idx: Option<usize>,
     pub final_idx: usize,
+    pub anchor_specificity: usize,
     pub synthesized_text: String,
 }
 
@@ -568,6 +569,7 @@ pub fn discover_multihop_chains(
                     hop1_idx: i,
                     mid_idx: None,
                     final_idx: j,
+                    anchor_specificity: matched_in_lhs1.len(),
                     synthesized_text: synth,
                 });
                 continue;
@@ -606,6 +608,7 @@ pub fn discover_multihop_chains(
                         hop1_idx: i,
                         mid_idx: Some(j),
                         final_idx: k,
+                        anchor_specificity: matched_in_lhs1.len(),
                         synthesized_text: synth,
                     });
                 }
@@ -613,6 +616,9 @@ pub fn discover_multihop_chains(
         }
     }
 
+    if let Some(max_spec) = chains.iter().map(|c| c.anchor_specificity).max() {
+        chains.retain(|c| c.anchor_specificity == max_spec);
+    }
     chains
 }
 
