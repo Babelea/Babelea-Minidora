@@ -18,7 +18,8 @@ use crate::reasoning::{
     extract_phonetic_tokens, is_symbolic_calc_query, synthesize_coordinated_multiclause,
     synthesize_symbolic_candidates, violates_possessive_target_u4,
 };
-use crate::pnrlm4::{pack_aligned_rgb3, pack_utf8_to_pixels, AgentState, E, NL};
+use crate::engram::escape_json_str_body;
+use crate::pnrlm4::{pack_aligned_rgb3, pack_utf8_to_pixels, AgentState, E};
 use crate::swarm::{
     agent_noise_schedule, assign_agent_cohort, fuse_cohort_states_and_hidden, SwarmConfig,
     SwarmEngine,
@@ -294,7 +295,8 @@ impl<'a> MinidoraExoskeleton<'a> {
             .into_iter()
             .filter(|(t, _)| !t.trim().is_empty())
             .map(|(text, role)| {
-                let aligned_pixels = pack_aligned_rgb3(&format!("\n{text}"));
+                let slot_fmt = if self.engine.model.has_gla_adapter() { format!("\\n{}", escape_json_str_body(&text)) } else { format!("\n{text}") };
+                let aligned_pixels = pack_aligned_rgb3(&slot_fmt);
                 MicroSlot {
                     text,
                     role,
@@ -385,7 +387,8 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
             if used_tokens + cost <= budget || slots.is_empty() {
                 used_tokens += cost;
-                let aligned_pixels = pack_aligned_rgb3(&format!("\n{sent}"));
+                let slot_fmt = if self.engine.model.has_gla_adapter() { format!("\\n{}", escape_json_str_body(&sent)) } else { format!("\n{sent}") };
+                let aligned_pixels = pack_aligned_rgb3(&slot_fmt);
                 seen.push(sent.clone());
                 slots.push(MicroSlot {
                     text: sent,
@@ -507,6 +510,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                             .any(|bt| !q_units.contains(bt) && sl.text.contains(bt.as_str()))
                     {
                         sl.resonance = sl.resonance.max(peak_hit_res * 0.88);
+                        sl.has_anchor_hit = true;
                     }
                 }
             }
@@ -563,7 +567,11 @@ impl<'a> MinidoraExoskeleton<'a> {
         }
 
         // Layer 3: Query-First State Fork & Arbitrary-N Cohort-Separated Swarm
-        let query_header = format!("### ユーザー:\n{query}");
+        let query_header = if model.has_gla_adapter() {
+            format!("{{\"user\": \"{}", escape_json_str_body(query))
+        } else {
+            format!("### ユーザー:\n{query}")
+        };
         let query_pixels = pack_aligned_rgb3(&query_header);
         let mut base_query_state = AgentState::new();
         let base_query_x =
@@ -689,11 +697,7 @@ impl<'a> MinidoraExoskeleton<'a> {
             if wk < 0.02 {
                 continue;
             }
-            for l in 0..NL {
-                for d in 0..E {
-                    fused_swarm_state.layers[l][d] += wk * cohort_states[k].layers[l][d];
-                }
-            }
+            fused_swarm_state.add_scaled(wk, &cohort_states[k]);
         }
 
         let (answer, engram_selected) = self.decode_contrastive_lattice(
@@ -794,7 +798,11 @@ impl<'a> MinidoraExoskeleton<'a> {
             return (candidates[0].text.clone(), candidates[0].from_engram);
         }
 
-        let cue = b"\n### \xe3\x82\xa2\xe3\x82\xb7\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xb3\xe3\x83\x88:\n";
+        let cue: &[u8] = if model.has_gla_adapter() {
+            b"\", \"assistant\": \""
+        } else {
+            b"\n### \xe3\x82\xa2\xe3\x82\xb7\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xb3\xe3\x83\x88:\n"
+        };
         let (cue_px, cue_rem) = pack_utf8_to_pixels(cue);
 
         let mut pre_swarm_st = swarm_state.clone();
@@ -875,7 +883,8 @@ impl<'a> MinidoraExoskeleton<'a> {
             }
             prev_pixels = cur_pixels;
 
-            let mean_contrastive_ll = ll_acc / (byte_cnt.max(1) as f32);
+            let ll_temp = if model.has_gla_adapter() { 0.52 } else { 1.0 };
+            let mean_contrastive_ll = (ll_acc / (byte_cnt.max(1) as f32)) * ll_temp;
             let must_cov = anchor_coverage_ratio(&cand.must_anchors, &cand.text);
             let rep_pen = duplicate_phrase_penalty(&cand.text);
             let style_bonus =
@@ -887,7 +896,7 @@ impl<'a> MinidoraExoskeleton<'a> {
 
             let (q_lex, _) = lexical_anchor_overlap(&q_units, query, &cand.text);
             let topic_bonus = if !topic_pfx.is_empty() && cand.text.starts_with(&topic_pfx) {
-                0.28
+                0.42
             } else {
                 0.0
             };
@@ -1108,7 +1117,7 @@ fn build_candidate_lattice(
             if s.role == SlotRole::Intention || s.resonance < top_res * 0.65 {
                 return false;
             }
-            if top_lex >= 0.35 && s.has_anchor_hit && s.lexical_score < top_lex * 0.72 {
+            if top_lex >= 0.25 && (!s.has_anchor_hit || (s.lexical_score > 0.0 && s.lexical_score < top_lex * 0.72)) {
                 return false;
             }
             if !asks_past && lead_role == Some(SlotRole::CurrentFact) && s.role == SlotRole::PastFact {
@@ -1127,6 +1136,14 @@ fn build_candidate_lattice(
         .take(2)
         .collect();
 
+    let all_slot_texts: Vec<String> = slots
+        .iter()
+        .filter(|s| s.role != SlotRole::Intention)
+        .map(|s| s.text.clone())
+        .collect();
+    let q_units_lat = extract_content_units(query);
+    let mh_chains = discover_multihop_chains(query, &q_units_lat, &all_slot_texts, style);
+
     for fact in &top_facts {
         let anchors = extract_must_anchors(&fact.text, query);
         push_cand(fact.text.clone(), anchors.clone(), fact.resonance, 0.0);
@@ -1136,7 +1153,10 @@ fn build_candidate_lattice(
             push_cand(pol, anchors.clone(), fact.resonance, 0.05);
         }
 
-        if !topic_pfx.is_empty() && !crate::reasoning::has_explicit_coordination(query) {
+        if !topic_pfx.is_empty()
+            && mh_chains.is_empty()
+            && !crate::reasoning::has_explicit_coordination(query)
+        {
             if let Some(pos) = fact.text.find(topic_pfx) {
                 let tail = &fact.text[pos + topic_pfx.len()..];
                 if !tail.is_empty() {
@@ -1202,18 +1222,13 @@ fn build_candidate_lattice(
                         format!("{f_pol}{advice}")
                     };
                     let avg_res = 0.5 * (primary_fact.resonance + intent.resonance);
-                    push_cand(connector, combined_anchors, avg_res, 0.28);
+                    push_cand(connector, combined_anchors, avg_res, 0.46);
                 }
             }
         }
     }
 
-    let all_slot_texts: Vec<String> = slots
-        .iter()
-        .filter(|s| s.role != SlotRole::Intention)
-        .map(|s| s.text.clone())
-        .collect();
-    let q_units_lat = extract_content_units(query);
+
 
     // Zero-training Symbolic Micro-Operators (chronological min/max, day-delta, unit sum, count)
     if is_symbolic_calc_query(query) {
@@ -1234,7 +1249,7 @@ fn build_candidate_lattice(
     }
 
     // Zero-training 2-3 Hop Transitive Entity-Chain Candidates
-    for ch in discover_multihop_chains(query, &q_units_lat, &all_slot_texts, style) {
+    for ch in mh_chains {
         let mut mh_anchors = extract_must_anchors(&all_slot_texts[ch.hop1_idx], query);
         for a in extract_must_anchors(&all_slot_texts[ch.final_idx], query) {
             if !mh_anchors.contains(&a) {
@@ -1679,7 +1694,7 @@ pub fn extract_content_units(text: &str) -> Vec<String> {
     const EN_STOP: &[&str] = &[
         "what", "where", "when", "who", "how", "why", "which", "is", "are", "was", "were",
         "the", "a", "an", "in", "on", "at", "to", "for", "of", "do", "does", "did", "can",
-        "now", "long", "much",
+        "now", "long", "much", "use", "uses", "used", "using", "run", "runs",
     ];
 
     let mut units = Vec::new();

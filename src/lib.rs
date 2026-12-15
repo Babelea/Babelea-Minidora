@@ -1,4 +1,4 @@
-//! `babelea-minidora` (`v0.5.0`): Zero-dependency Rust Minidora-dedicated deterministic
+//! `babelea-minidora` (`v0.6.0`): Zero-dependency Rust Minidora-dedicated deterministic
 //! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
 //! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
@@ -63,6 +63,7 @@ mod tests {
             e2: vec![0.02; V * E],
             blocks: blocks_vec.try_into().unwrap(),
             nf: [1.0; E],
+            gla_adapter: None,
             cr: vec![0.01; V * E],
             cg: vec![0.01; V * E],
             wr: vec![0.01; V * E],
@@ -559,5 +560,72 @@ depth: surface
             "got: {}",
             multi.answer
         );
+    }
+
+    #[test]
+    fn test_v060_dual_8m_gla_comm_model_superposition_and_hybrid_qa() {
+        use super::engram::build_aligned_assistant_prompt_for_model;
+        use super::pnrlm4::{GlaAdapterBlock, GlaCommAdapter, AF_CONV_K, AF_MLP};
+
+        let mut model = dummy_frozen_minidora();
+        assert_eq!(model.param_count(), 3_420_160);
+        assert_eq!(model.state_bytes_per_agent(), 4_096);
+
+        let af_blocks: Vec<GlaAdapterBlock> = (0..4)
+            .map(|_| GlaAdapterBlock {
+                norm_conv_w: [1.0; E],
+                norm_conv_b: [0.0; E],
+                conv_w: vec![0.01; E * AF_CONV_K],
+                conv_b: [0.0; E],
+                conv_gate_w: vec![0.01; E * E],
+                conv_gate_b: [0.0; E],
+                norm_mix_w: [1.0; E],
+                norm_mix_b: [0.0; E],
+                qkvg_w: vec![0.01; 4 * E * E],
+                decay_proj_w: vec![0.01; NH * E],
+                decay_proj_b: [0.0; NH],
+                proj_w: vec![0.01; E * E],
+                norm_mlp_w: [1.0; E],
+                norm_mlp_b: [0.0; E],
+                w_gate_w: vec![0.01; AF_MLP * E],
+                w_gate_b: vec![0.0; AF_MLP],
+                w_up_w: vec![0.01; AF_MLP * E],
+                w_up_b: vec![0.0; AF_MLP],
+                w_down_w: vec![0.01; E * AF_MLP],
+                w_down_b: [0.0; E],
+            })
+            .collect();
+        model.gla_adapter = Some(GlaCommAdapter {
+            blocks: af_blocks,
+            router_logits: vec![0.0, 0.0, 0.0, 3.0],
+            router_weights: vec![0.0429, 0.0429, 0.0429, 0.8713],
+            router_norm_w: [1.0; E],
+            router_norm_b: [0.0; E],
+        });
+
+        assert!(model.has_gla_adapter());
+        assert_eq!(model.arch_name(), "MiniDoraGLACommModel");
+        assert_eq!(model.param_count(), 8_172_068);
+        assert_eq!(model.state_bytes_per_agent(), 159_744); // 156 KiB
+
+        let p_json = build_aligned_assistant_prompt_for_model(&model, "こんにちは");
+        assert_eq!(p_json.len() % 3, 0);
+        assert!(p_json.starts_with("{\"user\": \"こんにちは\","));
+        assert!(p_json.ends_with("\"assistant\": \""));
+
+        let engine = SwarmEngine::new(&model, None);
+        let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
+        let mut cfg = SwarmConfig::default();
+        cfg.topology = SwarmTopology::parse("7").unwrap();
+
+        let ans = exo.answer_raw_pack(
+            "本番環境はどこで動いていますか？",
+            "[PAST] 旧本番環境は大阪リージョンだった。<|endoftext|>[CURRENT] 本番環境は東京リージョンで稼働している。",
+            "high",
+            100,
+            &cfg,
+        );
+        assert!(!ans.gated);
+        assert!(ans.answer.contains("東京リージョン"), "got: {}", ans.answer);
     }
 }

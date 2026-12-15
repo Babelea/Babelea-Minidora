@@ -75,9 +75,18 @@ def pad_rgb(s: str) -> np.ndarray:
     return np.frombuffer(b, dtype=np.uint8).reshape(1, -1, 3)
 
 
+def layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float = 1e-5) -> np.ndarray:
+    m = np.mean(x, axis=-1, keepdims=True)
+    v = np.mean((x - m) ** 2, axis=-1, keepdims=True)
+    return ((x - m) / np.sqrt(v + eps)) * w + b
+
+
 class MiniEncoder:
     def __init__(self, st_path: str):
         w = load_safetensors_numpy(st_path)
+        self.w = w
+        self.has_gla = "comm_router.layer_logits" in w
+        self.nf = w["nf"]
         self.e0, self.e1, self.e2 = w["e0"], w["e1"], w["e2"]
         self.blocks = []
         for i in range(4):
@@ -94,13 +103,50 @@ class MiniEncoder:
             })
 
     def encode_query_first_fork(self, query_text: str, slot_text: str) -> np.ndarray:
-        """Matches Exoskeleton Layer-3 Query-First State Fork (`### ユーザー:\\n{query}` -> `\\n{slot}`)."""
+        """Matches Exoskeleton Layer-3 Query-First State Fork for both 3.42M and 8.17M models."""
+        if not self.has_gla:
+            hs = [np.zeros((1, 256), dtype=np.float32) for _ in range(4)]
+            q_px = pad_rgb(f"### ユーザー:\n{query_text}")
+            _, hs = self._run(q_px, hs)
+            s_px = pad_rgb(f"\n{slot_text}")
+            x_s, _ = self._run(s_px, hs)
+            return x_s[0, -1]
+        # 8.17M MiniDoraGLACommModel pre-router-norm routed representation
+        q_esc = json.dumps(query_text, ensure_ascii=False)[1:-1]
+        s_esc = json.dumps(slot_text, ensure_ascii=False)[1:-1]
+        q_px = pad_rgb(f'{{"user": "{q_esc}')
+        s_px = pad_rgb(f'\\n{s_esc}')
+        full_px = np.concatenate([q_px, s_px], axis=1)
         hs = [np.zeros((1, 256), dtype=np.float32) for _ in range(4)]
-        q_px = pad_rgb(f"### ユーザー:\n{query_text}")
-        _, hs = self._run(q_px, hs)
-        s_px = pad_rgb(f"\n{slot_text}")
-        x_s, _ = self._run(s_px, hs)
-        return x_s[0, -1]
+        x_base, _ = self._run(full_px, hs)
+        H = rms_norm(x_base, self.nf)
+        T_len = H.shape[1]
+        w = self.w
+        layer_outs = []
+        for l in range(4):
+            pfx = f"af_blocks.{l}"
+            hc = layer_norm(H, w[f"{pfx}.norm_conv.weight"], w[f"{pfx}.norm_conv.bias"])
+            hp = np.pad(hc, ((0, 0), (6, 0), (0, 0)))
+            cw = w[f"{pfx}.conv.conv.weight"][:, 0, :]
+            conv_out = sum(hp[:, k:k+T_len, :] * cw[:, k] for k in range(7)) + w[f"{pfx}.conv.conv.bias"]
+            H = H + conv_out * sigmoid(hc @ w[f"{pfx}.conv_gate.weight"].T + w[f"{pfx}.conv_gate.bias"])
+            hm = layer_norm(H, w[f"{pfx}.norm_mix.weight"], w[f"{pfx}.norm_mix.bias"])
+            q, k_t, v_t, g = np.split(hm @ w[f"{pfx}.mixer.qkvg.weight"].T, 4, axis=-1)
+            q, k_t, v_t = silu(q.reshape(1, T_len, 8, 32)), silu(k_t.reshape(1, T_len, 8, 32)), v_t.reshape(1, T_len, 8, 32)
+            alpha = sigmoid((hm @ w[f"{pfx}.mixer.decay_proj.weight"].T + w[f"{pfx}.mixer.decay_proj.bias"]) + 2.0)
+            S = np.zeros((1, 8, 32, 32), dtype=np.float32)
+            outs = []
+            for t in range(T_len):
+                S = alpha[:, t, :, None, None] * S + k_t[:, t, :, :, None] * v_t[:, t, :, None, :]
+                outs.append(np.einsum("bhd,bhde->bhe", q[:, t], S))
+            H = H + (np.stack(outs, axis=1).reshape(1, T_len, 256) * silu(g)) @ w[f"{pfx}.mixer.proj.weight"].T
+            hf = layer_norm(H, w[f"{pfx}.norm_mlp.weight"], w[f"{pfx}.norm_mlp.bias"])
+            H = H + (silu(hf @ w[f"{pfx}.w_gate.weight"].T + w[f"{pfx}.w_gate.bias"]) * (hf @ w[f"{pfx}.w_up.weight"].T + w[f"{pfx}.w_up.bias"])) @ w[f"{pfx}.w_down.weight"].T + w[f"{pfx}.w_down.bias"]
+            layer_outs.append(H)
+        lw = w["comm_router.layer_logits"]
+        sw = np.exp(lw - lw.max()) / np.exp(lw - lw.max()).sum()
+        routed = sum(sw[i] * layer_outs[i] for i in range(4))
+        return routed[0, -1]
 
     def _run(self, px: np.ndarray, hs: list[np.ndarray]):
         B, C, _ = px.shape

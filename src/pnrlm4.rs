@@ -1,8 +1,11 @@
-//! Pure-Rust implementation of `PNRLM4ForByteRGB` (`summerAIO/minidora`, 3,420,160 params).
-//!
-//! 4-layer attention-free Byte-RGB (`(r, g, b)` 3-byte pixel) low-rank nonlinear recurrent
-//! model with intra-pixel autoregressive sub-byte cascade (`r -> g -> b`) and built-in
-//! Xorshift32 stochastic state exploration matching the upstream CUDA kernel.
+//! Pure-Rust implementation of both frozen `summerAIO/minidora` architectures:
+//! - **`PNRLM4ForByteRGB` (`3,420,160` params, 48 tensors)**: 4-layer Byte-RGB low-rank
+//!   nonlinear recurrent encoder/decoder (`4 KiB` vector state per agent).
+//! - **`MiniDoraGLACommModel` (`8,172,068` params, 131 tensors)**: Frozen 4-layer `PNRLM4`
+//!   encoder (`nf`) + 4-layer **Causal Depthwise `Conv1d(k=7)` + 8-Head Gated Linear Attention
+//!   (`GLA`, $S_t^{(h)} = \alpha_t^{(h)} S_{t-1}^{(h)} + k_t^{(h)} \otimes v_t^{(h)} \in \mathbb{R}^{32 \times 32}$) +
+//!   SwiGLU (`256 -> 1024 -> 256`)** adapter + `CrossLayerCommRouter` (`156 KiB` exact $O(1)$
+//!   recurrent state per agent, avoiding upstream Python's $O(T^2)$ full-window recomputation).
 
 use crate::engram::ByteEngramCursor;
 use crate::safetensors::SafeTensors;
@@ -16,10 +19,56 @@ pub const HD: usize = 32;
 pub const V: usize = 256;
 pub const RMS_EPS: f32 = 1e-6;
 
-/// Private 4-layer recurrent state for a single agent (`4 * 256 * 4 = 4,096` bytes).
+pub const AF_MLP: usize = 1024;
+pub const AF_CONV_K: usize = 7;
+pub const AF_CONV_HIST: usize = AF_CONV_K - 1; // 6 lag slots
+pub const LN_EPS: f32 = 1e-5;
+
+/// Per-layer causal state for `_MiniDoraGLAAdapterBlock`:
+/// - `conv_hist`: lag-aligned `h_{t-6} .. h_{t-1}` (`6 * 256 * 4 = 6,144` bytes)
+/// - `s_mat`: 8-head `32 x 32` associative outer-product KV fast-weight matrix (`32,768` bytes)
+#[derive(Clone, Debug)]
+pub struct GlaLayerState {
+    pub conv_hist: [[f32; E]; AF_CONV_HIST],
+    pub s_mat: [[f32; HD * HD]; NH],
+}
+
+impl Default for GlaLayerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlaLayerState {
+    pub fn new() -> Self {
+        Self {
+            conv_hist: [[0.0; E]; AF_CONV_HIST],
+            s_mat: [[0.0; HD * HD]; NH],
+        }
+    }
+}
+
+/// Heap-allocated `152 KiB` causal recurrent state for the 4-layer `GLA + Conv1d` adapter.
+#[derive(Clone, Debug)]
+pub struct GlaAgentState {
+    pub blocks: Vec<GlaLayerState>,
+}
+
+impl GlaAgentState {
+    pub fn with_layers(n_layers: usize) -> Self {
+        Self {
+            blocks: (0..n_layers).map(|_| GlaLayerState::new()).collect(),
+        }
+    }
+}
+
+/// Private recurrent state for a single Swarm agent:
+/// - `4 KiB` inline stack footprint (`layers` + `Option<Box<_>>`)
+/// - Lazily allocates `152 KiB` `GlaAgentState` on the heap when running `8.17M` `MiniDoraGLACommModel`.
 #[derive(Clone, Debug)]
 pub struct AgentState {
     pub layers: [[f32; E]; NL],
+    pub gla: Option<Box<GlaAgentState>>,
 }
 
 impl Default for AgentState {
@@ -32,6 +81,38 @@ impl AgentState {
     pub fn new() -> Self {
         Self {
             layers: [[0.0; E]; NL],
+            gla: None,
+        }
+    }
+
+    /// Linearly accumulates `weight * other` into `self` across both `PNRLM4` vector channels
+    /// and (when present) lag-aligned `Conv1d` history + `GLA` associative KV matrices $S^{(h)}$.
+    pub fn add_scaled(&mut self, weight: f32, other: &AgentState) {
+        if weight == 0.0 {
+            return;
+        }
+        for l in 0..NL {
+            for d in 0..E {
+                self.layers[l][d] += weight * other.layers[l][d];
+            }
+        }
+        if let Some(ref og) = other.gla {
+            let dst = self
+                .gla
+                .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(og.blocks.len())));
+            let n = dst.blocks.len().min(og.blocks.len());
+            for l in 0..n {
+                for lag in 0..AF_CONV_HIST {
+                    for d in 0..E {
+                        dst.blocks[l].conv_hist[lag][d] += weight * og.blocks[l].conv_hist[lag][d];
+                    }
+                }
+                for hd in 0..NH {
+                    for idx in 0..(HD * HD) {
+                        dst.blocks[l].s_mat[hd][idx] += weight * og.blocks[l].s_mat[hd][idx];
+                    }
+                }
+            }
         }
     }
 }
@@ -60,12 +141,48 @@ pub struct Pnrlm4Block {
 }
 
 #[derive(Debug)]
+pub struct GlaAdapterBlock {
+    pub norm_conv_w: [f32; E],
+    pub norm_conv_b: [f32; E],
+    pub conv_w: Vec<f32>, // (256, 7) flattened from (256, 1, 7)
+    pub conv_b: [f32; E],
+    pub conv_gate_w: Vec<f32>, // (256, 256)
+    pub conv_gate_b: [f32; E],
+
+    pub norm_mix_w: [f32; E],
+    pub norm_mix_b: [f32; E],
+    pub qkvg_w: Vec<f32>,       // (1024, 256)
+    pub decay_proj_w: Vec<f32>, // (8, 256)
+    pub decay_proj_b: [f32; NH],
+    pub proj_w: Vec<f32>, // (256, 256)
+
+    pub norm_mlp_w: [f32; E],
+    pub norm_mlp_b: [f32; E],
+    pub w_gate_w: Vec<f32>, // (1024, 256)
+    pub w_gate_b: Vec<f32>, // (1024)
+    pub w_up_w: Vec<f32>,   // (1024, 256)
+    pub w_up_b: Vec<f32>,   // (1024)
+    pub w_down_w: Vec<f32>, // (256, 1024)
+    pub w_down_b: [f32; E],
+}
+
+#[derive(Debug)]
+pub struct GlaCommAdapter {
+    pub blocks: Vec<GlaAdapterBlock>,
+    pub router_logits: Vec<f32>,
+    pub router_weights: Vec<f32>, // softmax(router_logits)
+    pub router_norm_w: [f32; E],
+    pub router_norm_b: [f32; E],
+}
+
+#[derive(Debug)]
 pub struct Pnrlm4Model {
     pub e0: Vec<f32>, // (256, 256)
     pub e1: Vec<f32>, // (256, 256)
     pub e2: Vec<f32>, // (256, 256)
     pub blocks: [Pnrlm4Block; NL],
     pub nf: [f32; E],
+    pub gla_adapter: Option<GlaCommAdapter>,
     pub cr: Vec<f32>, // (256, 256)
     pub cg: Vec<f32>, // (256, 256)
     pub wr: Vec<f32>, // (256, 256)
@@ -114,12 +231,101 @@ impl Pnrlm4Model {
             .try_into()
             .map_err(|_| "failed to build 4 PNRLM4 blocks".to_string())?;
 
+        // Auto-detect optional `MiniDoraGLACommModel` (`8.17M`, 131 tensors) adapter layers
+        let gla_adapter = if st.tensors.contains_key("comm_router.layer_logits") {
+            let mut n_af = 0usize;
+            while st
+                .tensors
+                .contains_key(&format!("af_blocks.{n_af}.mixer.qkvg.weight"))
+            {
+                n_af += 1;
+            }
+            if n_af == 0 {
+                return Err("comm_router present without af_blocks.* tensors".to_string());
+            }
+            let router_logits = st
+                .require("comm_router.layer_logits", &[n_af])?
+                .to_vec();
+            let max_lg = router_logits
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut router_weights: Vec<f32> =
+                router_logits.iter().map(|&v| (v - max_lg).exp()).collect();
+            let w_sum: f32 = router_weights.iter().sum();
+            for w in &mut router_weights {
+                *w /= w_sum.max(1e-9);
+            }
+            let router_norm_w = to_arr_256(st.require("comm_router.norm.weight", &[E])?);
+            let router_norm_b = to_arr_256(st.require("comm_router.norm.bias", &[E])?);
+
+            let mut af_blocks = Vec::with_capacity(n_af);
+            for l in 0..n_af {
+                let p = format!("af_blocks.{l}");
+                let mut decay_proj_b = [0.0f32; NH];
+                decay_proj_b.copy_from_slice(st.require(&format!("{p}.mixer.decay_proj.bias"), &[NH])?);
+                af_blocks.push(GlaAdapterBlock {
+                    norm_conv_w: to_arr_256(st.require(&format!("{p}.norm_conv.weight"), &[E])?),
+                    norm_conv_b: to_arr_256(st.require(&format!("{p}.norm_conv.bias"), &[E])?),
+                    conv_w: st
+                        .require(&format!("{p}.conv.conv.weight"), &[E, 1, AF_CONV_K])?
+                        .to_vec(),
+                    conv_b: to_arr_256(st.require(&format!("{p}.conv.conv.bias"), &[E])?),
+                    conv_gate_w: st
+                        .require(&format!("{p}.conv_gate.weight"), &[E, E])?
+                        .to_vec(),
+                    conv_gate_b: to_arr_256(st.require(&format!("{p}.conv_gate.bias"), &[E])?),
+                    norm_mix_w: to_arr_256(st.require(&format!("{p}.norm_mix.weight"), &[E])?),
+                    norm_mix_b: to_arr_256(st.require(&format!("{p}.norm_mix.bias"), &[E])?),
+                    qkvg_w: st
+                        .require(&format!("{p}.mixer.qkvg.weight"), &[4 * E, E])?
+                        .to_vec(),
+                    decay_proj_w: st
+                        .require(&format!("{p}.mixer.decay_proj.weight"), &[NH, E])?
+                        .to_vec(),
+                    decay_proj_b,
+                    proj_w: st
+                        .require(&format!("{p}.mixer.proj.weight"), &[E, E])?
+                        .to_vec(),
+                    norm_mlp_w: to_arr_256(st.require(&format!("{p}.norm_mlp.weight"), &[E])?),
+                    norm_mlp_b: to_arr_256(st.require(&format!("{p}.norm_mlp.bias"), &[E])?),
+                    w_gate_w: st
+                        .require(&format!("{p}.w_gate.weight"), &[AF_MLP, E])?
+                        .to_vec(),
+                    w_gate_b: st
+                        .require(&format!("{p}.w_gate.bias"), &[AF_MLP])?
+                        .to_vec(),
+                    w_up_w: st
+                        .require(&format!("{p}.w_up.weight"), &[AF_MLP, E])?
+                        .to_vec(),
+                    w_up_b: st
+                        .require(&format!("{p}.w_up.bias"), &[AF_MLP])?
+                        .to_vec(),
+                    w_down_w: st
+                        .require(&format!("{p}.w_down.weight"), &[E, AF_MLP])?
+                        .to_vec(),
+                    w_down_b: to_arr_256(st.require(&format!("{p}.w_down.bias"), &[E])?),
+                });
+            }
+
+            Some(GlaCommAdapter {
+                blocks: af_blocks,
+                router_logits,
+                router_weights,
+                router_norm_w,
+                router_norm_b,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             e0,
             e1,
             e2,
             blocks,
             nf,
+            gla_adapter,
             cr,
             cg,
             wr,
@@ -131,11 +337,50 @@ impl Pnrlm4Model {
         })
     }
 
+    #[inline]
+    pub fn has_gla_adapter(&self) -> bool {
+        self.gla_adapter.is_some()
+    }
+
+    pub fn arch_name(&self) -> &'static str {
+        if self.gla_adapter.is_some() {
+            "MiniDoraGLACommModel"
+        } else {
+            "PNRLM4ForByteRGB"
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        let base = 3_420_160usize;
+        if let Some(ref gla) = self.gla_adapter {
+            let per_af = E * 2 // norm_conv
+                + E * AF_CONV_K + E // conv
+                + E * E + E // conv_gate
+                + E * 2 // norm_mix
+                + 4 * E * E // qkvg
+                + NH * E + NH // decay_proj
+                + E * E // proj
+                + E * 2 // norm_mlp
+                + (AF_MLP * E + AF_MLP) * 2 // w_gate + w_up
+                + E * AF_MLP + E; // w_down
+            let router = gla.router_logits.len() + E * 2;
+            base + gla.blocks.len() * per_af + router
+        } else {
+            base
+        }
+    }
+
+    pub fn state_bytes_per_agent(&self) -> usize {
+        let base = NL * E * 4;
+        if let Some(ref gla) = self.gla_adapter {
+            base + gla.blocks.len() * (AF_CONV_HIST * E + NH * HD * HD) * 4
+        } else {
+            base
+        }
+    }
+
     /// Processes a single 3-byte pixel `(r, g, b)`, mutating `state` in place and returning
-    /// the pre-`nf` final-layer hidden state `x_last` (`[f32; 256]`).
-    ///
-    /// Returning the pre-`nf` vector allows multi-agent Swarm consensus to fuse vectors
-    /// before applying the final `nf` RMSNorm exactly once.
+    /// the pre-final-norm hidden state (`pre-nf` for `3.42M`, or `pre-comm_router.norm` for `8.17M`).
     pub fn step_pixel_unscaled(
         &self,
         rgb: [u8; 3],
@@ -158,7 +403,7 @@ impl Pnrlm4Model {
         x
     }
 
-    /// Runs the 4 recurrent blocks starting from an embedding vector `x`.
+    /// Runs the recurrent stack starting from an embedding vector `x`.
     pub fn forward_hidden_unscaled(
         &self,
         x: [f32; E],
@@ -172,13 +417,28 @@ impl Pnrlm4Model {
 
     fn forward_hidden(
         &self,
-        mut x: [f32; E],
+        x: [f32; E],
         state: &mut AgentState,
         noise: f32,
         seed: u64,
         agent_id: usize,
         output: bool,
     ) -> [f32; E] {
+        self.forward_hidden_opts(x, state, noise, seed, agent_id, output, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hidden_opts(
+        &self,
+        mut x: [f32; E],
+        state: &mut AgentState,
+        noise: f32,
+        seed: u64,
+        agent_id: usize,
+        output: bool,
+        run_gla: bool,
+    ) -> [f32; E] {
+        let has_gla = run_gla && self.gla_adapter.is_some();
         let mut normed = [0.0f32; E];
         let mut u = [0.0f32; E];
         let mut wo_out = [0.0f32; E];
@@ -224,8 +484,9 @@ impl Pnrlm4Model {
                 }
             }
 
-            // Intermediate prefill pixels need the last block's state, not its output.
-            if l_idx == NL - 1 && !output {
+            // Intermediate prefill pixels can skip the last PNRLM4 block's tail ONLY when no
+            // stateful GLA adapter sits downstream (`3.42M` mode).
+            if l_idx == NL - 1 && !output && !has_gla {
                 break;
             }
 
@@ -244,10 +505,114 @@ impl Pnrlm4Model {
                 x[d] += mlp_out[d];
             }
         }
-        x
+
+        if !run_gla {
+            return x;
+        }
+        let Some(ref gla) = self.gla_adapter else {
+            return x;
+        };
+
+        // `MiniDoraGLACommModel`: apply `nf` RMSNorm first, then step 4 causal `Conv1d + GLA + SwiGLU`
+        // blocks in O(1) time per pixel, returning the pre-`comm_router.norm` routed sum.
+        let mut h_cur = [0.0f32; E];
+        rms_norm_256(&x, &self.nf, &mut h_cur);
+
+        let n_af = gla.blocks.len();
+        let gla_state = state
+            .gla
+            .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(n_af)));
+
+        let mut routed = [0.0f32; E];
+        let mut ln_buf = [0.0f32; E];
+        let mut gate_256 = [0.0f32; E];
+        let mut qkvg = [0.0f32; 4 * E];
+        let mut decay_lg = [0.0f32; NH];
+        let mut q_act = [0.0f32; E];
+        let mut k_act = [0.0f32; E];
+        let mut mix_out = [0.0f32; E];
+        let mut proj_out = [0.0f32; E];
+        let mut ffn_gate = [0.0f32; AF_MLP];
+        let mut ffn_up = [0.0f32; AF_MLP];
+
+        for (l_af, af_blk) in gla.blocks.iter().enumerate() {
+            let st_l = &mut gla_state.blocks[l_af];
+
+            // 1. LayerNorm + Causal Depthwise Conv1d(k=7) + Sigmoid Gate
+            layer_norm_256(&h_cur, &af_blk.norm_conv_w, &af_blk.norm_conv_b, &mut ln_buf);
+            matvec(&af_blk.conv_gate_w, E, E, &ln_buf, &mut gate_256);
+            for d in 0..E {
+                let cw = &af_blk.conv_w[d * AF_CONV_K..(d + 1) * AF_CONV_K];
+                let mut c_acc = af_blk.conv_b[d];
+                for lag in 0..AF_CONV_HIST {
+                    c_acc += st_l.conv_hist[lag][d] * cw[lag];
+                }
+                c_acc += ln_buf[d] * cw[AF_CONV_HIST];
+                let g = sigmoid(gate_256[d] + af_blk.conv_gate_b[d]);
+                h_cur[d] += c_acc * g;
+            }
+            st_l.conv_hist.copy_within(1..AF_CONV_HIST, 0);
+            st_l.conv_hist[AF_CONV_HIST - 1] = ln_buf;
+
+            // 2. LayerNorm + 8-Head Gated Linear Attention (Matrix KV Fast-Weight Update)
+            layer_norm_256(&h_cur, &af_blk.norm_mix_w, &af_blk.norm_mix_b, &mut ln_buf);
+            matvec(&af_blk.qkvg_w, 4 * E, E, &ln_buf, &mut qkvg);
+            matvec(&af_blk.decay_proj_w, NH, E, &ln_buf, &mut decay_lg);
+
+            for d in 0..E {
+                q_act[d] = silu(qkvg[d]);
+                k_act[d] = silu(qkvg[E + d]);
+            }
+            let v_slice = &qkvg[2 * E..3 * E];
+            let g_slice = &qkvg[3 * E..4 * E];
+
+            for hd in 0..NH {
+                let alpha = sigmoid(decay_lg[hd] + af_blk.decay_proj_b[hd] + 2.0);
+                let off = hd * HD;
+                gla_head_step(
+                    &mut st_l.s_mat[hd],
+                    &q_act[off..off + HD],
+                    &k_act[off..off + HD],
+                    &v_slice[off..off + HD],
+                    alpha,
+                    &mut mix_out[off..off + HD],
+                );
+            }
+            for d in 0..E {
+                mix_out[d] *= silu(g_slice[d]);
+            }
+            matvec(&af_blk.proj_w, E, E, &mix_out, &mut proj_out);
+            for d in 0..E {
+                h_cur[d] += proj_out[d];
+            }
+
+            // On intermediate prefill steps (`!output`), the final adapter block's stateless
+            // SwiGLU FFN and `comm_router` output are never consumed by subsequent steps.
+            if l_af + 1 == n_af && !output {
+                break;
+            }
+
+            // 3. LayerNorm + SwiGLU FFN (256 -> 1024 -> 256)
+            layer_norm_256(&h_cur, &af_blk.norm_mlp_w, &af_blk.norm_mlp_b, &mut ln_buf);
+            matvec(&af_blk.w_gate_w, AF_MLP, E, &ln_buf, &mut ffn_gate);
+            matvec(&af_blk.w_up_w, AF_MLP, E, &ln_buf, &mut ffn_up);
+            for m in 0..AF_MLP {
+                ffn_gate[m] = silu(ffn_gate[m] + af_blk.w_gate_b[m]) * (ffn_up[m] + af_blk.w_up_b[m]);
+            }
+            matvec(&af_blk.w_down_w, E, AF_MLP, &ffn_gate, &mut proj_out);
+            let rw = gla.router_weights[l_af];
+            for d in 0..E {
+                h_cur[d] += proj_out[d] + af_blk.w_down_b[d];
+                if output {
+                    routed[d] += rw * h_cur[d];
+                }
+            }
+        }
+
+        routed
     }
 
-    /// Encodes a slice of 3-byte pixels sequentially, returning the last pre-`nf` hidden vector.
+    /// Encodes a slice of 3-byte pixels sequentially, returning the last pre-final-norm vector.
     pub fn encode_pixels_unscaled(
         &self,
         pixels: &[[u8; 3]],
@@ -308,8 +673,9 @@ impl Pnrlm4Model {
         if !pixels.is_empty() {
             let inv_len = 1.0f32 / (pixels.len() as f32);
             for &px in pixels {
-                x_last = self.step_pixel_unscaled(px, &mut state, 0.0, 1, 0);
-                let mut h_norm = self.apply_final_norm(&x_last);
+                x_last = self.forward_hidden_opts(self.embed_pixel(px), &mut state, 0.0, 1, 0, true, false);
+                let mut h_norm = [0.0f32; E];
+                rms_norm_256(&x_last, &self.nf, &mut h_norm);
                 for d in 0..E {
                     mean_traj[d] += h_norm[d] * inv_len;
                 }
@@ -359,9 +725,16 @@ impl Pnrlm4Model {
         [lp_r, lp_g, lp_b]
     }
 
+    /// Applies the architecture-appropriate final normalization before the Byte-RGB output heads:
+    /// - `3.42M` (`PNRLM4ForByteRGB`): `RMSNorm(x, self.nf, 1e-6)`
+    /// - `8.17M` (`MiniDoraGLACommModel`): `LayerNorm(x, comm_router.norm.weight, comm_router.norm.bias, 1e-5)`
     pub fn apply_final_norm(&self, x_unscaled: &[f32; E]) -> [f32; E] {
         let mut out = [0.0f32; E];
-        rms_norm_256(x_unscaled, &self.nf, &mut out);
+        if let Some(ref gla) = self.gla_adapter {
+            layer_norm_256(x_unscaled, &gla.router_norm_w, &gla.router_norm_b, &mut out);
+        } else {
+            rms_norm_256(x_unscaled, &self.nf, &mut out);
+        }
         out
     }
 
@@ -588,6 +961,47 @@ fn rms_norm_256_scalar(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
     }
 }
 
+#[inline]
+fn layer_norm_256_scalar(
+    x: &[f32; E],
+    weight: &[f32; E],
+    bias: &[f32; E],
+    out: &mut [f32; E],
+) {
+    let mean = x.iter().copied().sum::<f32>() / (E as f32);
+    let mut var_acc = 0.0f32;
+    for &v in x.iter() {
+        let diff = v - mean;
+        var_acc += diff * diff;
+    }
+    let inv_std = 1.0 / ((var_acc / (E as f32)) + LN_EPS).sqrt();
+    for d in 0..E {
+        out[d] = (x[d] - mean) * inv_std * weight[d] + bias[d];
+    }
+}
+
+#[inline]
+fn gla_head_step_scalar(
+    s_head: &mut [f32; HD * HD],
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    alpha: f32,
+    out_h: &mut [f32],
+) {
+    out_h[..HD].fill(0.0);
+    for i in 0..HD {
+        let ki = k_h[i];
+        let qi = q_h[i];
+        let row = &mut s_head[i * HD..(i + 1) * HD];
+        for j in 0..HD {
+            let s_val = alpha * row[j] + ki * v_h[j];
+            row[j] = s_val;
+            out_h[j] += qi * s_val;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -611,35 +1025,118 @@ unsafe fn rms_norm_256_avx2(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E])
     let out_ptr = out.as_mut_ptr();
 
     let mut sum_vec = _mm256_setzero_ps();
-    let simd_end = (E / 8) * 8;
     let mut d = 0;
-    while d < simd_end {
+    while d < E {
         let vx = _mm256_loadu_ps(x_ptr.add(d));
         sum_vec = _mm256_fmadd_ps(vx, vx, sum_vec);
         d += 8;
     }
-    let mut sum_sq = hsum256_ps(sum_vec);
-    while d < E {
-        let v = *x_ptr.add(d);
-        sum_sq += v * v;
-        d += 1;
-    }
-
+    let sum_sq = hsum256_ps(sum_vec);
     let inv_rms = 1.0 / ((sum_sq / (E as f32)) + RMS_EPS).sqrt();
     let inv_rms_vec = _mm256_set1_ps(inv_rms);
 
     d = 0;
-    while d < simd_end {
+    while d < E {
         let vx = _mm256_loadu_ps(x_ptr.add(d));
         let vw = _mm256_loadu_ps(w_ptr.add(d));
         let scaled = _mm256_mul_ps(_mm256_mul_ps(vx, inv_rms_vec), vw);
         _mm256_storeu_ps(out_ptr.add(d), scaled);
         d += 8;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn layer_norm_256_avx2(
+    x: &[f32; E],
+    weight: &[f32; E],
+    bias: &[f32; E],
+    out: &mut [f32; E],
+) {
+    use std::arch::x86_64::*;
+    let x_ptr = x.as_ptr();
+    let w_ptr = weight.as_ptr();
+    let b_ptr = bias.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    let mut sum_vec = _mm256_setzero_ps();
+    let mut d = 0;
     while d < E {
-        *out_ptr.add(d) = *x_ptr.add(d) * inv_rms * *w_ptr.add(d);
-        d += 1;
+        sum_vec = _mm256_add_ps(sum_vec, _mm256_loadu_ps(x_ptr.add(d)));
+        d += 8;
     }
+    let mean = hsum256_ps(sum_vec) / (E as f32);
+    let vmean = _mm256_set1_ps(mean);
+
+    let mut var_vec = _mm256_setzero_ps();
+    d = 0;
+    while d < E {
+        let diff = _mm256_sub_ps(_mm256_loadu_ps(x_ptr.add(d)), vmean);
+        var_vec = _mm256_fmadd_ps(diff, diff, var_vec);
+        d += 8;
+    }
+    let inv_std = 1.0 / ((hsum256_ps(var_vec) / (E as f32)) + LN_EPS).sqrt();
+    let vinv = _mm256_set1_ps(inv_std);
+
+    d = 0;
+    while d < E {
+        let centered = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x_ptr.add(d)), vmean), vinv);
+        let res = _mm256_fmadd_ps(centered, _mm256_loadu_ps(w_ptr.add(d)), _mm256_loadu_ps(b_ptr.add(d)));
+        _mm256_storeu_ps(out_ptr.add(d), res);
+        d += 8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gla_head_step_avx2(
+    s_head: &mut [f32; HD * HD],
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    alpha: f32,
+    out_h: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let vp = v_h.as_ptr();
+    let v0 = _mm256_loadu_ps(vp);
+    let v1 = _mm256_loadu_ps(vp.add(8));
+    let v2 = _mm256_loadu_ps(vp.add(16));
+    let v3 = _mm256_loadu_ps(vp.add(24));
+    let valpha = _mm256_set1_ps(alpha);
+
+    let mut o0 = _mm256_setzero_ps();
+    let mut o1 = _mm256_setzero_ps();
+    let mut o2 = _mm256_setzero_ps();
+    let mut o3 = _mm256_setzero_ps();
+
+    let sp_base = s_head.as_mut_ptr();
+    for i in 0..HD {
+        let vk = _mm256_set1_ps(*k_h.get_unchecked(i));
+        let vq = _mm256_set1_ps(*q_h.get_unchecked(i));
+        let row = sp_base.add(i * HD);
+
+        let s0 = _mm256_fmadd_ps(valpha, _mm256_loadu_ps(row), _mm256_mul_ps(vk, v0));
+        let s1 = _mm256_fmadd_ps(valpha, _mm256_loadu_ps(row.add(8)), _mm256_mul_ps(vk, v1));
+        let s2 = _mm256_fmadd_ps(valpha, _mm256_loadu_ps(row.add(16)), _mm256_mul_ps(vk, v2));
+        let s3 = _mm256_fmadd_ps(valpha, _mm256_loadu_ps(row.add(24)), _mm256_mul_ps(vk, v3));
+
+        _mm256_storeu_ps(row, s0);
+        _mm256_storeu_ps(row.add(8), s1);
+        _mm256_storeu_ps(row.add(16), s2);
+        _mm256_storeu_ps(row.add(24), s3);
+
+        o0 = _mm256_fmadd_ps(vq, s0, o0);
+        o1 = _mm256_fmadd_ps(vq, s1, o1);
+        o2 = _mm256_fmadd_ps(vq, s2, o2);
+        o3 = _mm256_fmadd_ps(vq, s3, o3);
+    }
+
+    let op = out_h.as_mut_ptr();
+    _mm256_storeu_ps(op, o0);
+    _mm256_storeu_ps(op.add(8), o1);
+    _mm256_storeu_ps(op.add(16), o2);
+    _mm256_storeu_ps(op.add(24), o3);
 }
 
 #[inline]
@@ -650,6 +1147,39 @@ pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
         return;
     }
     rms_norm_256_scalar(x, weight, out);
+}
+
+#[inline]
+pub fn layer_norm_256(
+    x: &[f32; E],
+    weight: &[f32; E],
+    bias: &[f32; E],
+    out: &mut [f32; E],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { layer_norm_256_avx2(x, weight, bias, out) };
+        return;
+    }
+    layer_norm_256_scalar(x, weight, bias, out);
+}
+
+#[inline]
+pub fn gla_head_step(
+    s_head: &mut [f32; HD * HD],
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    alpha: f32,
+    out_h: &mut [f32],
+) {
+    debug_assert!(q_h.len() >= HD && k_h.len() >= HD && v_h.len() >= HD && out_h.len() >= HD);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe { gla_head_step_avx2(s_head, q_h, k_h, v_h, alpha, out_h) };
+        return;
+    }
+    gla_head_step_scalar(s_head, q_h, k_h, v_h, alpha, out_h);
 }
 
 #[inline]
@@ -757,7 +1287,6 @@ fn matvec_add(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
     for (block, dst) in blocks.by_ref().zip(outputs.by_ref()) {
         let rows: [&[f32]; 4] = std::array::from_fn(|r| &block[r * cols..(r + 1) * cols]);
         let mut acc = [dst[0], dst[1], dst[2], dst[3]];
-        // Vectorize independent rows without changing any row's summation order.
         for (c, &v) in x[..cols].iter().enumerate() {
             for r in 0..4 {
                 acc[r] += rows[r][c] * v;
@@ -939,6 +1468,7 @@ mod tests {
                 wd: weights(E * MF),
             }),
             nf: [1.0; E],
+            gla_adapter: None,
             cr: weights(V * E),
             cg: weights(V * E),
             wr: weights(V * E),
@@ -950,32 +1480,91 @@ mod tests {
         }
     }
 
+    fn test_gla_model() -> Pnrlm4Model {
+        let mut base = test_model();
+        let mut rng = XorShift64::new(98765);
+        let mut weights = |n| (0..n).map(|_| (rng.next_f32() - 0.5) * 0.08).collect();
+        let af_blocks: Vec<GlaAdapterBlock> = (0..4)
+            .map(|_| GlaAdapterBlock {
+                norm_conv_w: [1.0; E],
+                norm_conv_b: [0.01; E],
+                conv_w: weights(E * AF_CONV_K),
+                conv_b: [0.005; E],
+                conv_gate_w: weights(E * E),
+                conv_gate_b: [0.1; E],
+                norm_mix_w: [1.0; E],
+                norm_mix_b: [-0.01; E],
+                qkvg_w: weights(4 * E * E),
+                decay_proj_w: weights(NH * E),
+                decay_proj_b: [0.02; NH],
+                proj_w: weights(E * E),
+                norm_mlp_w: [1.0; E],
+                norm_mlp_b: [0.0; E],
+                w_gate_w: weights(AF_MLP * E),
+                w_gate_b: weights(AF_MLP),
+                w_up_w: weights(AF_MLP * E),
+                w_up_b: weights(AF_MLP),
+                w_down_w: weights(E * AF_MLP),
+                w_down_b: [0.002; E],
+            })
+            .collect();
+        base.gla_adapter = Some(GlaCommAdapter {
+            blocks: af_blocks,
+            router_logits: vec![0.0, 0.0, 0.0, 3.0],
+            router_weights: vec![0.0429, 0.0429, 0.0429, 0.8713],
+            router_norm_w: [1.0; E],
+            router_norm_b: [0.0; E],
+        });
+        base
+    }
+
     #[test]
     fn prefill_matches_individual_steps() {
-        let model = test_model();
-        let pixels = [[0, 255, 128], [12, 3, 9], [250, 42, 7], [8, 6, 5]];
-        for n in [0, 1, pixels.len()] {
-            for noise in [0.0, 0.035] {
-                let mut reference = AgentState {
-                    layers: [[0.125; E]; NL],
-                };
-                let mut state = reference.clone();
-                let mut expected = [0.0; E];
-                let seed = u64::MAX - 10;
-                for (step, &rgb) in pixels[..n].iter().enumerate() {
-                    expected = model.step_pixel_unscaled(
-                        rgb,
-                        &mut reference,
-                        noise,
-                        seed.wrapping_add(step as u64 * 7919),
-                        17,
-                    );
-                }
-                let actual =
-                    model.encode_pixels_unscaled(&pixels[..n], &mut state, noise, seed, 17);
-                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
-                for (a, b) in state.layers.iter().zip(&reference.layers) {
-                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        for model in [test_model(), test_gla_model()] {
+            let pixels = [
+                [0, 255, 128],
+                [12, 3, 9],
+                [250, 42, 7],
+                [8, 6, 5],
+                [19, 88, 201],
+                [33, 66, 99],
+                [144, 21, 77],
+                [5, 15, 25],
+            ];
+            for n in [0, 1, 3, pixels.len()] {
+                for noise in [0.0, 0.035] {
+                    let mut reference = AgentState {
+                        layers: [[0.125; E]; NL],
+                        gla: None,
+                    };
+                    let mut state = reference.clone();
+                    let mut expected = [0.0; E];
+                    let seed = u64::MAX - 10;
+                    for (step, &rgb) in pixels[..n].iter().enumerate() {
+                        expected = model.step_pixel_unscaled(
+                            rgb,
+                            &mut reference,
+                            noise,
+                            seed.wrapping_add(step as u64 * 7919),
+                            17,
+                        );
+                    }
+                    let actual =
+                        model.encode_pixels_unscaled(&pixels[..n], &mut state, noise, seed, 17);
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                    for (a, b) in state.layers.iter().zip(&reference.layers) {
+                        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                    }
+                    if let (Some(sa), Some(sb)) = (&state.gla, &reference.gla) {
+                        for (la, lb) in sa.blocks.iter().zip(&sb.blocks) {
+                            for (ca, cb) in la.conv_hist.iter().zip(&lb.conv_hist) {
+                                assert_eq!(ca.map(f32::to_bits), cb.map(f32::to_bits));
+                            }
+                            for (ma, mb) in la.s_mat.iter().zip(&lb.s_mat) {
+                                assert_eq!(ma.map(f32::to_bits), mb.map(f32::to_bits));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1009,24 +1598,41 @@ mod tests {
     }
 
     #[test]
-    fn test_rms_norm_256_matches_scalar() {
-        let xv = deterministic_vec(E, 42);
-        let wv = deterministic_vec(E, 1337);
-        let x: [f32; E] = xv.try_into().unwrap();
-        let w: [f32; E] = wv.try_into().unwrap();
+    fn test_rms_and_layer_norm_256_and_gla_head_match_scalar() {
+        let x: [f32; E] = deterministic_vec(E, 42).try_into().unwrap();
+        let w: [f32; E] = deterministic_vec(E, 1337).try_into().unwrap();
+        let b: [f32; E] = deterministic_vec(E, 777).try_into().unwrap();
 
-        let mut out_scalar = [0.0f32; E];
-        let mut out_dispatch = [0.0f32; E];
-        rms_norm_256_scalar(&x, &w, &mut out_scalar);
-        rms_norm_256(&x, &w, &mut out_dispatch);
-
+        let mut rms_s = [0.0f32; E];
+        let mut rms_d = [0.0f32; E];
+        rms_norm_256_scalar(&x, &w, &mut rms_s);
+        rms_norm_256(&x, &w, &mut rms_d);
         for i in 0..E {
-            assert!(
-                (out_scalar[i] - out_dispatch[i]).abs() <= 1e-5,
-                "rms_norm_256 mismatch at {i}: scalar={} dispatch={}",
-                out_scalar[i],
-                out_dispatch[i]
-            );
+            assert!((rms_s[i] - rms_d[i]).abs() <= 1e-5);
+        }
+
+        let mut ln_s = [0.0f32; E];
+        let mut ln_d = [0.0f32; E];
+        layer_norm_256_scalar(&x, &w, &b, &mut ln_s);
+        layer_norm_256(&x, &w, &b, &mut ln_d);
+        for i in 0..E {
+            assert!((ln_s[i] - ln_d[i]).abs() <= 1e-5);
+        }
+
+        let mut s_mat_a: [f32; HD * HD] = deterministic_vec(HD * HD, 91).try_into().unwrap();
+        let mut s_mat_b = s_mat_a;
+        let q = deterministic_vec(HD, 11);
+        let k = deterministic_vec(HD, 22);
+        let v = deterministic_vec(HD, 33);
+        let mut out_a = [0.0f32; HD];
+        let mut out_b = [0.0f32; HD];
+        gla_head_step_scalar(&mut s_mat_a, &q, &k, &v, 0.882, &mut out_a);
+        gla_head_step(&mut s_mat_b, &q, &k, &v, 0.882, &mut out_b);
+        for i in 0..(HD * HD) {
+            assert!((s_mat_a[i] - s_mat_b[i]).abs() <= 1e-5);
+        }
+        for j in 0..HD {
+            assert!((out_a[j] - out_b[j]).abs() <= 1e-5);
         }
     }
 

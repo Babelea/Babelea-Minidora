@@ -29,6 +29,21 @@ pub fn pad_str_to_rgb_boundary(s: &str) -> Vec<u8> {
 
 /// Builds an assistant turn prompt guaranteed to end on an exact `0 mod 3` byte boundary so
 /// autoregressive Byte-RGB generation starts cleanly at pixel byte 0 (`e0`).
+pub fn escape_json_str_body(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn build_aligned_assistant_prompt(query: &str) -> String {
     for spaces in ["  ", "   ", " "] {
         let cand = format!("{query}{spaces}\n### アシスタント:\n");
@@ -41,6 +56,20 @@ pub fn build_aligned_assistant_prompt(query: &str) -> String {
         fallback.push(' ');
     }
     fallback
+}
+
+pub fn build_aligned_assistant_prompt_for_model(model: &Pnrlm4Model, query: &str) -> String {
+    if !model.has_gla_adapter() {
+        return build_aligned_assistant_prompt(query);
+    }
+    let q_esc = escape_json_str_body(query);
+    for spaces in [" ", "  ", "   "] {
+        let cand = format!("{{\"user\": \"{q_esc}\",{spaces}\"assistant\": \"");
+        if cand.len() % 3 == 0 {
+            return cand;
+        }
+    }
+    format!("{{\"user\": \"{q_esc}\", \"assistant\": \"")
 }
 
 #[derive(Clone, Debug)]

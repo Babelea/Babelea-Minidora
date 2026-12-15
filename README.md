@@ -1,32 +1,24 @@
-# Babelea-Minidora (`v0.5.0`)
+# Babelea-Minidora (`v0.6.0`)
 
-**Minidora-Dedicated Deterministic Exoskeleton, Byte-RGB Engram Hybrid Fusion, Zero-Training Multi-Hop/Symbolic Reasoning & Arbitrary-$N$ Swarm Reader (`N = 1 .. ∞`)** in 100% pure Rust (`[dependencies]` completely empty), wrapping **100% frozen [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)** (`PNRLM4ForByteRGB`, **3,420,160** shared parameters, zero weight modifications, zero gradient training) with a built-in **Neveremem 100-token structural memory engine** and zero-LLM write-time `ingest`.
+**Minidora-Dedicated Deterministic Exoskeleton, Byte-RGB Engram Hybrid Fusion, Zero-Training Multi-Hop/Symbolic Reasoning & $O(1)$ Dual-Architecture Swarm Engine (`3.42M` & `8.17M`, `N = 1 .. ∞`)** in 100% pure Rust (`[dependencies]` completely empty), wrapping **100% frozen [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)** across **both** upstream checkpoints automatically:
 
-## Why a Minidora-Dedicated Exoskeleton + Zero-Training Reasoning Layer?
+- **`MiniDoraGLACommModel` (`8,172,068` params, `131` tensors, `32.70 MB`, latest HF `main` `1a04148c`)**: Frozen 4-layer `PNRLM4` encoder + 4-layer **Causal Depthwise `Conv1d(k=7)` + 8-Head Gated Linear Attention (`GLA`, $S_t^{(h)} = \alpha_t^{(h)} S_{t-1}^{(h)} + k_t^{(h)} \otimes v_t^{(h)} \in \mathbb{R}^{32 \times 32}$) + SwiGLU (`256 -> 1024 -> 256`)** + `CrossLayerCommRouter` + JSON chat SFT (`{"user": ..., "assistant": "`). Executed in **exact $O(1)$ incremental time per pixel (`156 KiB` state/agent, AVX2+FMA accelerated)** instead of upstream Python's $O(T^2)$ window recomputation.
+- **`PNRLM4ForByteRGB` (`3,420,160` params, `48` tensors, `13.68 MB`, legacy HF `8dcf5efc`)**: 4-layer Byte-RGB nonlinear low-rank recurrent model (`4 KiB` state/agent, `### ユーザー:` SFT).
 
-Empirical introspection of frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`) reveals five physical properties of a 3.42M attention-free Byte-RGB recurrent model:
+## Key Capabilities (`v0.6.0`, Zero External Crates, Zero Model Training)
 
-1. **Short-Horizon Decay Bias (`25 / 1024` Slow Registers)**: Median decay $a_d = \sigma(\text{la}_d)$ is `0.1556` in Layer 0 and `0.250–0.260` in Layers 1–3; only **25 dimensions** (`8 + 6 + 6 + 5`) across all 4 layers have $a_d \ge 0.95$. Feeding `[Fact] -> [Query]` wipes out `~97%` of fact dimensions ($0.25^{18} \approx 10^{-11}$) before decoding starts.
-2. **Anisotropic Hidden-State Cone (`mean_cos = 0.663`)**: Unwhitened mean-pooled trajectories cluster in a narrow cone dominated by UTF-8 `0xE3` prefixes and Japanese particles (`44.4%` raw Top-1). Unsupervised **All-but-the-Top (`k = 2`) Whitening + `SpanMaxSim`** collapses anisotropy to `0.128` and lifts pure neural Top-1 retrieval to **`61.9%` (`+17.5 pt`)** with zero training.
-3. **Mod-3 Byte-RGB Channel Sensitivity (`e0`, `e1`, `e2`)**: Dropping trailing `1..=2` remainder bytes shifts UTF-8 sequences into the wrong RGB embedding table.
-4. **Non-Shared Majority-Vote Inversion**: Averaging across distinct non-shared fact slots suppresses the single informed cohort as an outlier ($\mathcal{O}(1/N)$ signal dilution).
-5. **No QK Copy Heads or Symbolic Arithmetic**: Free recurrent decoding cannot reliably execute 2–3 hop entity chasing, unordered ISO date sorting/subtraction, numeric summation, or cross-script Katakana↔ASCII matching without deterministic scaffolding.
+- **Automatic Dual `3.42M` / `8.17M` Engine & Associative Fast-Weight Superposition (`src/pnrlm4.rs`)**: Auto-detects 48-tensor vs. 131-tensor `SafeTensors` on load, switches native prompt framing (`### ユーザー:` vs. RGB-3 phase-aligned `{"user": ..., "assistant": "`), runs fused 4-register AVX2 GLA outer-product updates & `LayerNorm`, and linearly superposes active cohorts' `128 KiB` GLA $K^\top V$ matrices ($S_{\text{swarm}} = \sum_k w_k S^{(k)}$).
+- **Zero-LLM Write-Time Distillation (`babelea-minidora ingest`)**: Segments raw conversation turns or notes into frontmatter-equipped `entries/*.md` (`fact | episode | intention`, `core | surface | settled`), grounds relative dates (`[YYYY-MM-DD]`), confirms duplicates, **automatically supersedes conflicting older same-topic `surface` facts to `settled`**, links 1-hop `related` edges, and rebuilds `INDEX.md` + `index.json`.
+- **Unsupervised All-but-the-Top Whitened `SpanMaxSim` & Zero-Dict Phonological Metaphone (`src/reasoning.rs`)**: Power-iteration top-2 principal component removal (`44.4% -> 61.9%` pure neural Top-1 retrieval) plus pure phonological Katakana ↔ English consonant-skeleton matching (`キャッシュ ↔ cache`, `データベース ↔ database`, `ステージング ↔ staging`, `レートリミット ↔ rate limit`).
+- **2–3 Hop Directional Entity-Chain Chasing, Symbolic Micro-Operators & Coordinated Multi-Clause Synthesis**: Traces `RHS(S_1) -> LHS(S_2) -> LHS(S_3)` chains, gates missing possessive attributes (`U4`), computes unordered `YYYY-MM-DD` `latest`/`earliest`, day-delta subtraction (`何日間`), unit-aligned sums (`合計`/`total`), counts (`何回`/`何件`), and pairs `AとB` / `A and B` clauses.
 
-`Babelea-Minidora v0.5.0` solves all five purely in zero-dependency Rust around **100% untouched `model.safetensors`**:
+## Measured Benchmarks Across Both Frozen Checkpoints (`--agents 8`, 78 Cases Total)
 
-- **Zero-LLM Write-Time Distillation (`babelea-minidora ingest`)**: Segments raw conversation turns or notes into frontmatter-equipped `entries/*.md` (`fact | episode | intention`, `self | counterpart | world`, `core | surface | settled`, `salience`), grounds relative dates (`[YYYY-MM-DD]`), confirms duplicates, **automatically supersedes conflicting older same-topic `surface` facts to `settled`**, links 1-hop `related` edges, and rebuilds `INDEX.md` + `index.json`.
-- **Unsupervised All-but-the-Top Whitened `SpanMaxSim` & Zero-Dict Phonological Metaphone (`src/reasoning.rs`)**: Power-iteration top-2 principal component removal on per-pixel `256`-dim trajectories plus pure phonological Katakana ↔ English consonant-skeleton matching (`キャッシュ ↔ cache`, `データベース ↔ database`, `ステージング ↔ staging`, `レートリミット ↔ rate limit`, zero hardcoded word table).
-- **2–3 Hop Directional Entity-Chain Chasing & Possessive `U4` Gate**: Traces `RHS(S_1) -> LHS(S_2) [-> LHS(S_3)]` transitive chains (`本番DB -> db-prod-03 -> 東京第2ゾーン`, `ワーカー -> k8s-batch-east -> pool-g5 -> NVIDIA A10G`) while gating entity-shared missing possessive attributes (`決済APIの担当者の自宅住所は？` -> `U4` abstain).
-- **Symbolic Temporal/Numeric Micro-Operators & Coordinated Multi-Clause Synthesis**: Deterministic `YYYY-MM-DD` `latest`/`earliest`, exact day-delta subtraction (`何日間`), unit-aligned numeric sum (`合計` / `total`), occurrence/item counting (`何回` / `何件`), and submodular `AとB` / `A and B` multi-clause pairing.
-- **`Exoskeleton × Engram` Hybrid Contrastive Lattice (`--decoder hybrid`, default)**: Fuses `ByteEngramCursor` pointer-copied candidates (`generate_grounded`) directly into the Null-contrastive Byte-RGB Lattice ($\tilde{\ell} = (1+\lambda)\ell_{\text{swarm}} - \lambda\ell_0$).
-
-## Measured Benchmarks on Frozen `summerAIO/minidora` (`--agents 8`, Zero Training)
-
-| Benchmark Suite | Categories & Cases | `v0.4.0` Macro F1 | `v0.5.0` Macro F1 | `v0.5.0` Exact Matches |
+| Benchmark Suite | Cases | `3.42M` (`PNRLM4`) F1 | `8.17M` (`GLAComm`) F1 | Exact Matches (Both Models) |
 | :--- | :--- | :--- | :--- | :--- |
-| `examples/hard_qa_bench_v2.jsonl` | **32 cases**: Cross-script (`xscript`), 2–3 Hop (`hop`), Date/Math (`calc`), Multi-clause (`multi`) | `0.4341` | **`1.0000`** | **`32 / 32`** (`+56.59 pt`) |
-| `examples/hard_qa_bench.jsonl` | **40 cases**: Temporal `[CURRENT]/[PAST]`, Digit/Negation, `Fact×Intention`, `U4` Traps, English/Code | `0.9983` | **`0.9983`** | **`39 / 40`** (`U4` `8 / 8`) |
-| `examples/sample_qa_bench.jsonl` | **6 cases**: Core baseline QA + `U4` abstention | `1.0000` | **`1.0000`** | **`6 / 6`** |
+| `examples/sample_qa_bench.jsonl` | 6 | **`1.0000`** | **`1.0000`** | **`6 / 6`** |
+| `examples/hard_qa_bench.jsonl` (v1: 5 categories) | 40 | **`0.9983`** | **`0.9983`** | **`39 / 40`** (`U4` `8 / 8`) |
+| `examples/hard_qa_bench_v2.jsonl` (v2: `xscript`, `hop`, `calc`, `multi`) | 32 | **`1.0000`** | **`1.0000`** | **`32 / 32`** |
 
 ## Quick Start
 
@@ -34,10 +26,11 @@ Empirical introspection of frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`) reve
 cargo test --release --all-targets
 cargo build --release
 
-# Download unmodified summerAIO/minidora (13.68 MB)
+# Download latest 8.17M MiniDoraGLACommModel (or legacy 3.42M PNRLM4ForByteRGB)
 curl -L -o model.safetensors https://huggingface.co/summerAIO/minidora/resolve/main/model.safetensors
+./target/release/babelea-minidora inspect --weights model.safetensors
 
-# Run both adversarial benchmarks (72 hard cases total)
+# Run all 72 hard adversarial QA cases
 cat examples/hard_qa_bench.jsonl \
   | ./target/release/babelea-minidora pipe --weights model.safetensors --agents 8 --decoder hybrid
 cat examples/hard_qa_bench_v2.jsonl \

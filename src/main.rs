@@ -1,4 +1,4 @@
-//! `babelea-minidora` CLI (`v0.5.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! `babelea-minidora` CLI (`v0.6.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
 //! Write-Time Deterministic `ingest` Memory Distiller, & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`)
 //! for 100% frozen `summerAIO/minidora` (`PNRLM4`).
 
@@ -6,7 +6,7 @@ use babelea_minidora::babelea::{
     answer_babelea_pack_with_boost, answer_babelea_pack_with_profile, json_escape,
     load_queries_sidecar, parse_babelea_jsonl_line,
 };
-use babelea_minidora::engram::{build_aligned_assistant_prompt, DEFAULT_COPY_BOOST};
+use babelea_minidora::engram::{build_aligned_assistant_prompt_for_model, DEFAULT_COPY_BOOST};
 use babelea_minidora::exoskeleton::{
     load_qa_bench_jsonl, tune_exoskeleton_profile, MinidoraExoskeleton, MinidoraTuningProfile,
 };
@@ -496,14 +496,23 @@ fn main() {
     if sub == "inspect" {
         let slow = model.slow_channel_coords(profile.slow_decay_thresh);
         println!(
-            "file: {}\ntensors: {}\ntotal_params: {} ({:.2} MiB F32 equiv, 100% frozen)\nslow_channels (a >= {:.2}): {}/1024 dims",
+            "file: {}\narchitecture: {}\ntensors: {}\ntotal_params: {} ({:.2} MiB F32 equiv, 100% frozen)\nagent_state: {} KiB/agent (O(1) incremental recurrent)\nslow_channels (a >= {:.2}): {}/1024 dims",
             w_path.display(),
+            model.arch_name(),
             tensor_count,
             total_params,
             (total_params * 4) as f64 / (1024.0 * 1024.0),
+            model.state_bytes_per_agent() / 1024,
             profile.slow_decay_thresh,
             slow.len()
         );
+        if let Some(ref gla) = model.gla_adapter {
+            println!(
+                "  gla_adapter: {} layers (CausalConv1d k=7 + 8-head 32x32 GLA + SwiGLU-1024) | router_weights={:?}",
+                gla.blocks.len(),
+                gla.router_weights.iter().map(|w| (w * 10000.0).round() / 10000.0).collect::<Vec<_>>()
+            );
+        }
         for (l, blk) in model.blocks.iter().enumerate() {
             let mut sorted_a = blk.a.to_vec();
             sorted_a.sort_by(|a, b| a.total_cmp(b));
@@ -534,7 +543,8 @@ fn main() {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
     let n_agents = cfg.topology.num_agents();
-    let eff_m = (n_agents as f64) * 3.42016;
+    let eff_m = (n_agents as f64) * ((model.param_count() as f64) / 1_000_000.0);
+    let state_kb = (n_agents * model.state_bytes_per_agent()) / 1024;
     let topo_label = cfg.topology.label();
 
     match sub {
@@ -563,7 +573,7 @@ fn main() {
             match decoder {
                 DecoderBackend::Raw => {
                     let slots = inj.to_non_shared_swarm_slots(cfg.topology.max_non_shared_slots());
-                    let aligned_prompt = build_aligned_assistant_prompt(&query);
+                    let aligned_prompt = build_aligned_assistant_prompt_for_model(&model, &query);
                     let ans =
                         engine.generate_with_non_shared_contexts(&slots, &aligned_prompt, &cfg);
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -655,13 +665,12 @@ fn main() {
                 eprintln!("error: --prompt <text> is required for generate");
                 std::process::exit(1);
             }
-            let aligned = build_aligned_assistant_prompt(&prompt);
+            let aligned = build_aligned_assistant_prompt_for_model(&model, &prompt);
             let t0 = Instant::now();
             let ans = engine.generate_with_non_shared_contexts(&[], &aligned, &cfg);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]",
-                n_agents * 4
+                "[topology={topo_label} agents={n_agents} eff={eff_m:.2}M state={state_kb}KB load={load_ms:.1}ms gen={elapsed_ms:.1}ms]"
             );
             println!("{ans}");
         }
@@ -861,6 +870,7 @@ fn dummy_pnrlm4_model() -> Pnrlm4Model {
         e2: vec![0.01; V * E],
         blocks,
         nf: [1.0; E],
+        gla_adapter: None,
         cr: vec![0.01; V * E],
         cg: vec![0.01; V * E],
         wr: vec![0.01; V * E],

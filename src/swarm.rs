@@ -2,10 +2,10 @@
 //! attention-free mutual communication, balanced ragged tree reduction, explicit $D$-tier
 //! hierarchies, `std::thread::scope` multi-threading, and size-invariant `RlConsensusMixer`.
 
-use crate::engram::{build_aligned_assistant_prompt, pad_str_to_rgb_boundary, ByteEngramCursor};
+use crate::engram::{build_aligned_assistant_prompt_for_model, pad_str_to_rgb_boundary, ByteEngramCursor};
 use crate::pnrlm4::{
     decode_valid_utf8_prefix, pack_aligned_rgb3, pack_utf8_to_pixels, sigmoid, AgentState,
-    Pnrlm4Model, XorShift64, E, NL,
+    Pnrlm4Model, XorShift64, E,
 };
 use crate::safetensors::SafeTensors;
 
@@ -419,11 +419,7 @@ pub fn fuse_cohort_states_and_hidden(
     let mut fused_state = AgentState::new();
     for (i, st) in state_slice.iter().enumerate() {
         let w = weights[i] * inv_sum;
-        for l in 0..NL {
-            for d in 0..E {
-                fused_state.layers[l][d] += w * st.layers[l][d];
-            }
-        }
+        fused_state.add_scaled(w, st);
     }
     (fused_x, fused_state)
 }
@@ -592,7 +588,7 @@ impl<'a> SwarmEngine<'a> {
         cfg: &SwarmConfig,
         copy_boost: f32,
     ) -> String {
-        let aligned_prompt = build_aligned_assistant_prompt(query);
+        let aligned_prompt = build_aligned_assistant_prompt_for_model(self.model, query);
         if cfg.max_pixels == 0 {
             return String::new();
         }
@@ -1178,7 +1174,7 @@ fn init_single_agent(
 }
 
 fn find_stop_sequence(buf: &[u8]) -> Option<usize> {
-    for needle in [b"<|end|>".as_slice(), b"###".as_slice()] {
+    for needle in [b"<|end|>".as_slice(), b"###".as_slice(), b"\"}".as_slice()] {
         if let Some(pos) = buf.windows(needle.len()).position(|w| w == needle) {
             return Some(pos);
         }
