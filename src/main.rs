@@ -1,4 +1,4 @@
-//! `babelea-minidora` CLI (`v0.7.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
+//! `babelea-minidora` CLI (`v0.8.0`) — Hybrid `Exoskeleton × Engram` Grounded Reader,
 //! Write-Time Deterministic `ingest` Memory/Codebase Distiller, Persistent `.bswarm` Stigmergy,
 //! & Arbitrary-$N$ Swarm Engine (`N = 1 .. ∞`) for 100% frozen `summerAIO/minidora`.
 
@@ -21,6 +21,7 @@ use babelea_minidora::stigmergy::PersistentSwarmPod;
 use babelea_minidora::swarm::{
     RlConsensusMixer, SwarmConfig, SwarmEngine, SwarmTopology, DEFAULT_TREE_FANOUT,
 };
+use babelea_minidora::vocab_layer::BabeleaVocabLayer;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -40,8 +41,10 @@ fn print_usage() {
     eprintln!(
         "Usage:
   babelea-minidora ingest     --memory <repo_dir> (--code <src_dir> | --text <text> | --file <path> | --stdin) [--today YYYY-MM-DD] [--subject auto|self|counterpart|world] [--core] [--pin]
+  babelea-minidora vocab-init --weights <model.safetensors> --out <vocab.bvocab> [--memory <repo_dir>] [--vocab-add <TERM=CTX|HINT>] [--ridge-lambda 0.05]
+  babelea-minidora vocab-ask  --vocab <vocab.bvocab> --memory <repo_dir> --weights <model.safetensors> --query <text> [--decoder hybrid|engram]
   babelea-minidora swarm-init --memory <repo_dir> --weights <model.safetensors> --out <pod.bswarm> [--agents N]
-  babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--memory <repo_dir> --remember <text>]
+  babelea-minidora swarm-ask  --swarm <pod.bswarm> --weights <model.safetensors> --query <text> [--waves 5] [--vocab <vocab.bvocab>] [--memory <repo_dir> --remember <text>]
   babelea-minidora ask      --memory <repo_dir> --weights <model.safetensors> --query <text> [--agents N] [--fanout F] [--mode SPEC] [--budget 100] [--decoder hybrid|exoskeleton|engram|raw] [--copy-boost F] [--profile tuning.json] [--mixer <rl.safetensors>] [--today YYYY-MM-DD] [--show-injected]
   babelea-minidora inject   --memory <repo_dir> --query <text> [--budget 100] [--today YYYY-MM-DD]
   babelea-minidora index    --memory <repo_dir>
@@ -81,6 +84,9 @@ fn main() {
     let mut input_file: Option<PathBuf> = None;
     let mut code_path: Option<PathBuf> = None;
     let mut swarm_pod_path: Option<PathBuf> = None;
+    let mut vocab_pod_path: Option<PathBuf> = None;
+    let mut vocab_add_specs: Vec<String> = Vec::new();
+    let mut ridge_lambda: f64 = 0.05;
     let mut remember_text: Option<String> = None;
     let mut max_waves: usize = 5;
     let mut ingest_text = String::new();
@@ -150,6 +156,18 @@ fn main() {
             }
             "--swarm" if i + 1 < args.len() => {
                 swarm_pod_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--vocab" if i + 1 < args.len() => {
+                vocab_pod_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--vocab-add" if i + 1 < args.len() => {
+                vocab_add_specs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--ridge-lambda" if i + 1 < args.len() => {
+                ridge_lambda = args[i + 1].parse().unwrap_or(0.05);
                 i += 2;
             }
             "--remember" if i + 1 < args.len() => {
@@ -587,8 +605,18 @@ fn main() {
             std::process::exit(1);
         })
     });
+    let vocab_layer = if sub != "vocab-init" {
+        vocab_pod_path.as_deref().map(|vp: &Path| {
+            BabeleaVocabLayer::load_bvocab(vp).unwrap_or_else(|e| {
+                eprintln!("failed to load .bvocab {}: {e}", vp.display());
+                std::process::exit(1);
+            })
+        })
+    } else {
+        None
+    };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    let engine = SwarmEngine::new(&model, rl_mixer.as_ref());
+    let engine = SwarmEngine::new(&model, rl_mixer.as_ref()).with_vocab_layer(vocab_layer.as_ref());
     let n_agents = cfg.topology.num_agents();
     let eff_m = (n_agents as f64) * ((model.param_count() as f64) / 1_000_000.0);
     let state_kb = (n_agents * model.state_bytes_per_agent()) / 1024;
@@ -945,6 +973,102 @@ fn main() {
                 res.gated
             );
             println!("{}", res.answer);
+        }
+        "vocab-init" => {
+            let dest = out_path.or(vocab_pod_path).unwrap_or_else(|| {
+                eprintln!("error: --out <vocab.bvocab> is required for vocab-init");
+                std::process::exit(1);
+            });
+            let t0 = Instant::now();
+            let empty_dir = PathBuf::from("");
+            let repo_ref = memory_dir.as_deref().unwrap_or(empty_dir.as_path());
+            let vl = BabeleaVocabLayer::build_from_repo(
+                &model,
+                repo_ref,
+                &vocab_add_specs,
+                ridge_lambda,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("vocab-init error: {e}");
+                std::process::exit(1);
+            });
+            let bytes = vl.save_bvocab(&dest).unwrap_or_else(|e| {
+                eprintln!("failed to save .bvocab: {e}");
+                std::process::exit(1);
+            });
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "initialized Babelea FP16 Vocab Layer ({}) -> {} (entries={}, anchors={}, f16_ridge={} KiB, pod={:.1} KiB in {:.1}ms)",
+                vl.arch_name,
+                dest.display(),
+                vl.entries.len(),
+                vl.anchors.len(),
+                vl.ridge.byte_len() / 1024,
+                (bytes as f64) / 1024.0,
+                elapsed_ms
+            );
+        }
+        "vocab-ask" => {
+            let Some(ref vl) = vocab_layer else {
+                eprintln!("error: --vocab <vocab.bvocab> is required for vocab-ask");
+                std::process::exit(1);
+            };
+            let dir = memory_dir.unwrap_or_else(|| {
+                eprintln!("error: --memory <repo_dir> is required for vocab-ask");
+                std::process::exit(1);
+            });
+            if query.is_empty() {
+                eprintln!("error: --query <text> is required for vocab-ask");
+                std::process::exit(1);
+            }
+            let t0 = Instant::now();
+            let entries = load_memory_repo(&dir).unwrap_or_else(|e| {
+                eprintln!("load error: {e}");
+                std::process::exit(1);
+            });
+            let inj = inject_within_budget(
+                &entries,
+                &query,
+                budget,
+                today.as_deref(),
+                audience.as_deref(),
+            );
+            match decoder {
+                DecoderBackend::Engram => {
+                    let (core_premise, evidence_slots) =
+                        inj.to_grounded_evidence_slots(cfg.topology.max_non_shared_slots());
+                    let (ans, jumps) = vl.generate_grounded_vocab_jump(
+                        &engine,
+                        &core_premise,
+                        &evidence_slots,
+                        &query,
+                        &cfg,
+                        copy_boost,
+                    );
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[vocab-engram entries={} copy_jumps={jumps} f16_ridge={} agents={n_agents} exec={elapsed_ms:.1}ms]",
+                        vl.entries.len(),
+                        vl.ridge.is_f16()
+                    );
+                    println!("{ans}");
+                }
+                _ => {
+                    let exo = MinidoraExoskeleton::new_hybrid(&engine, profile);
+                    let out = exo.answer_injection(&query, &inj, &cfg);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[vocab-hybrid entries={} f16_ridge={} slots={} res={:.3} engram_win={} gated={} exec={elapsed_ms:.1}ms]",
+                        vl.entries.len(),
+                        vl.ridge.is_f16(),
+                        out.active_slots,
+                        out.top_resonance,
+                        out.engram_selected,
+                        out.gated
+                    );
+                    println!("{}", out.answer);
+                }
+            }
         }
         other => {
             eprintln!("unknown subcommand: {other}");

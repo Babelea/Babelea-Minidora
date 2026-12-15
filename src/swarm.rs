@@ -479,11 +479,24 @@ pub fn balanced_cluster_ranges(n: usize, fanout: usize) -> Vec<(usize, usize)> {
 pub struct SwarmEngine<'a> {
     pub model: &'a Pnrlm4Model,
     pub rl_mixer: Option<&'a RlConsensusMixer>,
+    pub vocab_layer: Option<&'a crate::vocab_layer::BabeleaVocabLayer>,
 }
 
 impl<'a> SwarmEngine<'a> {
     pub fn new(model: &'a Pnrlm4Model, rl_mixer: Option<&'a RlConsensusMixer>) -> Self {
-        Self { model, rl_mixer }
+        Self {
+            model,
+            rl_mixer,
+            vocab_layer: None,
+        }
+    }
+
+    pub fn with_vocab_layer(
+        mut self,
+        vocab_layer: Option<&'a crate::vocab_layer::BabeleaVocabLayer>,
+    ) -> Self {
+        self.vocab_layer = vocab_layer;
+        self
     }
 
     #[inline]
@@ -588,6 +601,18 @@ impl<'a> SwarmEngine<'a> {
         cfg: &SwarmConfig,
         copy_boost: f32,
     ) -> String {
+        if let Some(vl) = self.vocab_layer {
+            return vl
+                .generate_grounded_vocab_jump(
+                    self,
+                    core_premise,
+                    evidence_slots,
+                    query,
+                    cfg,
+                    copy_boost,
+                )
+                .0;
+        }
         let aligned_prompt = build_aligned_assistant_prompt_for_model(self.model, query);
         if cfg.max_pixels == 0 {
             return String::new();
@@ -806,6 +831,17 @@ impl<'a> SwarmEngine<'a> {
             }
         }
         text
+    }
+
+    pub(crate) fn cohort_weighted_consensus_pub(
+        &self,
+        topology: &SwarmTopology,
+        x_agents: &[[f32; E]],
+        slot_weights: &[f32],
+        n_slots: usize,
+        rounds: usize,
+    ) -> [f32; E] {
+        self.cohort_weighted_consensus(topology, x_agents, slot_weights, n_slots, rounds)
     }
 
     fn cohort_weighted_consensus(

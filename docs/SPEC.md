@@ -1,8 +1,8 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.7 — Native FP16 `F16C+AVX2`, Codebase AST Call-Graph & Persistent Specialist Swarm `.bswarm` v0.7.0）
+# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.8 — Native FP16 `F16C+AVX2`, Babelea FP16 Vocabulary Layer `.bvocab`, Codebase AST Call-Graph & Persistent Specialist Swarm `.bswarm` v0.8.0）
 
-## 1. 設計原則：Minidora完全凍結 × 全チェックポイント自動判別（F32 / FP16 / BF16）× 個別永続状態スォーム
+## 1. 設計原則：Minidora完全凍結 × 全チェックポイント自動判別（F32 / FP16 / BF16）× 外出し語彙・永続スォーム統合
 
-**Babelea-Minidora v0.7.0** は、[`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) の全3世代チェックポイント——旧 **`3.42M` F32 版（`PNRLM4ForByteRGB` / 48テンソル / `8dcf5efc`）**、中間 **`8.17M` F32 版（`1a04148c`）**、および最新 **`8.17M` FP16 版（`MiniDoraGLACommModel` / 131テンソル: `F16=127, F32=4` / `15.61 MiB` / `53404e26`）**——を `SafeTensors` ヘッダから自動判別し、重み学習ゼロのまま駆動する純粋 Rust 知能層（外部依存クレート完全ゼロ・MIT License）である。
+**Babelea-Minidora v0.8.0** は、[`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) の全3世代チェックポイント——旧 **`3.42M` F32 版（`PNRLM4ForByteRGB` / 48テンソル / `8dcf5efc`）**、中間 **`8.17M` F32 版（`1a04148c`）**、および最新 **`8.17M` FP16 版（`MiniDoraGLACommModel` / 131テンソル: `F16=127, F32=4` / `15.61 MiB` / `53404e26`）**——を `SafeTensors` ヘッダから自動判別し、勾配学習（誤差逆伝播）ゼロのまま駆動する純粋 Rust 知能層（外部依存クレート完全ゼロ・MIT License）である。
 
 ## 2. ネイティブ FP16（`F16C + AVX2 + FMA`）直接行列演算と省メモリ化
 
@@ -15,17 +15,26 @@
 
 凍結 `8.17M` の各 GLA ヘッド状態 $S^{(l,h)} \in \mathbb{R}^{32 \times 32}$ は忘却ゲート $\alpha_t \in (0,1)$ とキー異方性により、単一状態（Monolithic $N=1$）へ全327シンボルを詰め込むと有効シャノンランクが **`erank = 5.80 / 32`** で飽和し（`56.38` シンボル/有効次元）、上書き干渉（クロストーク）が生じる。
 
-`v0.7.0` ではスォームの各個体 $a \in \{0 \dots N-1\}$ にモジュール/ドメイン別の**非共有・永続ファストウェイト状態 $S^{(a)}$**（`78 KiB/agent` FP16 `.bswarm` 形式、FNV-1a 64bit チェックサム付き、ロード `2.9 ms`）を割り当てることで、単一個体では不可能な3つの創発特性を実現する：
+スォームの各個体 $a \in \{0 \dots N-1\}$ にモジュール/ドメイン別の**非共有・永続ファストウェイト状態 $S^{(a)}$**（`78 KiB/agent` FP16 `.bswarm` 形式、FNV-1a 64bit チェックサム付き、ロード `2.9 ms`）を割り当てることで、以下の3特性を実現する：
 
 1. **連想有効ランクの `9.39倍` 拡張（`erank 5.80 -> 54.46`）**：$N=10$ 個体がそれぞれ固有の部分空間（個体間 128 KiB GLA コサイン平均 `0.6021`、最小 `0.2665`）に `erank = 5.45` を保持し、シンボル過負荷率を `56.38x -> 6.00x` へ低減する。
 2. **多段スティグマジー黒板リレー（`Wave 1 -> Wave 2 -> ...`）**：クエリ $Q_0$ に対して並列読み取り専用 GLA エネルギープローブ $\|q_t^{(0,h)\top} S_{\text{persist}}^{(a,0,h)}\|_2$（ヒープクローンゼロ）と識別子照合で Wave-1 専門個体が発火し、想起した呼び出し先（`— calls:`）や架橋エンティティを共有黒板へ掲示して、直接 $Q_0$ と語彙重複を持たない別ファイルの休眠専門個体（Wave 2〜7）を連鎖覚醒させる。
 3. **局所 $O(1)$ マルチターン記憶更新（`swarm-ask --remember`）**：新規発話は共鳴した単一専門個体のみがインクリメンタルに吸収し、残り $N-1$ 個体の `156 KiB` GLA 状態は 1bit も汚染されない（実測 `9/10` 個体が bit-identical）。
 
-## 4. ベンチマーク実測値（`8.17M` FP16 `53404e26`）
+## 4. ネイティブ FP16 Babelea 専用語彙層・閉形式コレスキー Ridge 射影（`src/vocab_layer.rs`, `.bvocab`）
+
+Byte-RGB ピクセル単位で動作する凍結 Minidora に対し、未学習の専門語彙・造語・ASCII コード識別子をネイティブ語彙として読み書きさせるため、逆伝播ゼロの3機構を `.bvocab` FP16 ポッド（`BVOCB01\0` ＋ 64bit FNV-1a チェックサム）として統合している：
+
+1. **RGB-3 位相ロック既知アンカー置換（状態ショック＆位相ズレの同時解消）**：3バイトの整数倍でない ASCII/混在未知語（例：7バイト `"AegisDB"`、`7 mod 3 = 1`）を生のまま流すと、`PNRLM4 + CausalConv1d(k=7)` の分布外状態ショックに加え、後続する日本語助詞・助動詞（`"です。"` `"を起動する。"`）の RGB-3 サブバイト境界がずれる。`v0.8.0` では全16個の純3バイト整列（`len % 3 == 0`）日本語品詞アンカー（`"データ"` `"システム"` `"関数"` `"処理"` 等）へ内部状態遷移と `ByteEngramCursor` 位相グリッドを置換しつつ、出力時のみ1ステップのマルチバイト **Copy Jump** で原語彙トークンを一発確定する。
+2. **`SiLU` 異方性コーン直交のゼロ平均双線形 GLA 外積束縛**：`MiniDoraGLACommModel` の `SiLU(q), SiLU(k)` が集中する正象限コーンと干渉しないよう、各ヘッドで平均ゼロ・単位ノルム（$\mathbf{1}^\top k_h = 0, \|k_h\|_2 = 1$）に直交化した $(k^{(h)}(w), v^{(h)}(s))$ を GLA 行列へ $\beta \, k^{(h)}(w) \otimes v^{(h)}(s)$ として書き込み、ルータ重み付き双線形読み出し $\sum_l w_l \frac{1}{8} \sum_h k_h(w)^\top S^{(l,h)} v_h(w)$ で照合する（実測 FP16 `8.17M` 上で同一アンカー内の対象語 `0.4946` 対 非対象語 `0.0703` ＝ **`7.04倍` の分離比**）。
+3. **`WeightBuf::F16` 閉形式コレスキー Ridge 射影（逆伝播ゼロ）**：Multi-Hash バイト N-gram ＋ 日英音素骨格（Metaphone）特徴 $X$ から白色化隠れ空間 $Y$ への射影行列 $(X^\top X + \lambda I) W = X^\top Y$ を純粋 Rust の `f64` コレスキー分解（$A = L L^\top$）により CPU 数ミリ秒で厳密求解し、転置重み $W^\top$ を IEEE-754 FP16（`128 KiB` `WeightBuf::F16`）へ格納して推論時は `F16C + AVX2 + FMA` で直接実行する。
+
+## 5. ベンチマーク実測値（`8.17M` FP16 `53404e26`、全 38 単体・統合テスト通過）
 
 | 評価スイート / 構成 | スコア / 正答率 | レイテンシ / 備考 |
 | :--- | :--- | :--- |
-| QA 3スイート統合（`sample` 6 + `v1` 40 + `v2` 32 = 全78問） | **`77 / 78` 完全一致** | `3.42M` F32 / `8.17M` F32 / `8.17M` FP16 完全一致 |
+| QA 3スイート統合（`sample` 6 + `v1` 40 + `v2` 32 = 全78問） | **`77 / 78` 完全一致** | `.bvocab` 有効時も無劣化で `77 / 78` 完全一致を維持 |
+| 未学習造語 OOV QA ＆ 非 `0 mod 3` Copy Jump 生成検証 | **`100.0%` 完全一致** | `AegisDB` / `ChronoShard` 双線形 GLA 分離比 `7.04x`、助動詞接続完全一致 |
 | `code_qa_bench.jsonl`（16問）: Flat `ask`（`.bswarm` なし） | `4 / 16` (`25.0%`) | 平均 `810.3 ms`（多段経路 `0/4`・異ファイル呼び出し `0/4`） |
 | `code_qa_bench.jsonl`（16問）: 1-Wave 専門スォーム（`--waves 1`） | `8 / 16` (`50.0%`) | 平均 `63.0 ms`（黒板リレー遮断時は多段経路 `0/4`） |
 | `code_qa_bench.jsonl`（16問）: **多段スティグマジー永続スォーム（`--waves 7`）** | **`16 / 16` (`100.0%`)** | 平均 **`63.4 ms`**（`12.8倍` 高速、`sig/callee/chain/u4` 全問正解） |

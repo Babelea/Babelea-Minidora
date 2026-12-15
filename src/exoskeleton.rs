@@ -576,6 +576,9 @@ impl<'a> MinidoraExoskeleton<'a> {
         let mut base_query_state = AgentState::new();
         let base_query_x =
             model.encode_pixels_unscaled(&query_pixels, &mut base_query_state, 0.0, cfg.seed, 0);
+        if let Some(vl) = self.engine.vocab_layer {
+            vl.inject_matched_gla_bindings(model, query, &mut base_query_state, 0.45);
+        }
 
         let null_state = base_query_state.clone();
         let null_x = base_query_x;
@@ -656,12 +659,15 @@ impl<'a> MinidoraExoskeleton<'a> {
                     grp_st.push(agent_states[ag].clone());
                 }
             }
-            let (fx, fst) = fuse_cohort_states_and_hidden(
+            let (fx, mut fst) = fuse_cohort_states_and_hidden(
                 &grp_x,
                 &grp_st,
                 cfg.comm_rounds,
                 self.engine.rl_mixer,
             );
+            if let Some(vl) = self.engine.vocab_layer {
+                vl.inject_matched_gla_bindings(model, &compiled.slots[slot_idx].text, &mut fst, 1.0);
+            }
             cohort_x.push(fx);
             cohort_states.push(fst);
         }
@@ -824,9 +830,14 @@ impl<'a> MinidoraExoskeleton<'a> {
             Vec::new();
 
         for cand in &candidates {
-            let mut full_bytes = Vec::with_capacity(cue_rem.len() + cand.text.len() + 3);
+            let (eval_surface, cand_vids) = if let Some(vl) = self.engine.vocab_layer {
+                vl.rewrite_oov_to_anchors(&cand.text)
+            } else {
+                (cand.text.clone(), Vec::new())
+            };
+            let mut full_bytes = Vec::with_capacity(cue_rem.len() + eval_surface.len() + 3);
             full_bytes.extend_from_slice(cue_rem);
-            full_bytes.extend_from_slice(cand.text.as_bytes());
+            full_bytes.extend_from_slice(eval_surface.as_bytes());
             let valid_len = full_bytes.len();
             let pad = (3 - (valid_len % 3)) % 3;
             for _ in 0..pad {
@@ -900,6 +911,11 @@ impl<'a> MinidoraExoskeleton<'a> {
             } else {
                 0.0
             };
+            let gla_vocab_bonus = if let Some(vl) = self.engine.vocab_layer {
+                (vl.mean_gla_energy(model, &pre_swarm_st, &cand_vids) * 0.08).min(0.10)
+            } else {
+                0.0
+            };
             let total = mean_contrastive_ll
                 + self.profile.anchor_cov_bonus * must_cov
                 + self.profile.cohort_prior_bonus * cand.source_resonance
@@ -907,6 +923,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 + topic_bonus
                 + cand.synthesis_bonus
                 + style_bonus
+                + gla_vocab_bonus
                 - rep_pen;
 
             if total > best_score {

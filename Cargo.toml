@@ -1,9 +1,9 @@
 [package]
 name = "babelea-minidora"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency Rust Minidora-dedicated deterministic exoskeleton, Hybrid Engram Copy-Pointer, write-time Neveremem ingest, & Arbitrary-N Swarm Reader for frozen summerAIO/minidora (PNRLM4)."
+description = "Zero-dependency Rust Minidora-dedicated deterministic exoskeleton, Native FP16 (F16C+AVX2) engine, Babelea .bvocab Closed-Form Ridge Vocabulary Layer, .bswarm Stigmergy, & Arbitrary-N Swarm Reader for frozen summerAIO/minidora."
 
 [dependencies]
 # Zero external crate dependencies (100% Rust std).

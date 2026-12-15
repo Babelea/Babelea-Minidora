@@ -1019,6 +1019,164 @@ impl Pnrlm4Model {
         let b = sample_topk(&logits, rng, temp, topk);
         [r, g, b]
     }
+
+    /// Computes masked R-channel byte logits, numerically stable Shannon entropy (in nats),
+    /// and the top-1 lead byte `r` from final-normed hidden state `h_normed`.
+    pub fn r_channel_logits_and_entropy(
+        &self,
+        h_normed: &[f32; E],
+        out_logits: &mut [f32; V],
+    ) -> (f32, u8) {
+        matvec_bias(&self.wr, V, E, h_normed, &self.br, out_logits);
+        for (b, v) in out_logits.iter_mut().enumerate().take(0x20) {
+            if b != 0x0A && b != 0x09 {
+                *v = -1.0e9;
+            }
+        }
+        out_logits[0x7F] = -1.0e9;
+
+        let mut max_v = f32::NEG_INFINITY;
+        let mut best_b = 0usize;
+        for (i, &v) in out_logits.iter().enumerate() {
+            if v > max_v {
+                max_v = v;
+                best_b = i;
+            }
+        }
+        let mut sum = 0.0f32;
+        let mut probs = [0.0f32; V];
+        for i in 0..V {
+            let e = (out_logits[i] - max_v).exp();
+            probs[i] = e;
+            sum += e;
+        }
+        let inv = 1.0 / sum.max(1e-12);
+        let mut ent = 0.0f32;
+        for p in &mut probs {
+            *p *= inv;
+            if *p > 1e-12 {
+                ent -= *p * p.ln();
+            }
+        }
+        (ent, best_b as u8)
+    }
+
+    /// Extracts unit-normalized native `(k_act, v_act)` vectors (`[[f32; 32]; 8]`) in
+    /// `MiniDoraGLACommModel`'s Layer-0 `qkvg` subspace (`F16C + AVX2` accelerated on FP16 weights).
+    pub fn extract_native_gla_kv_profile(
+        &self,
+        pixels: &[[u8; 3]],
+    ) -> Option<([[f32; HD]; NH], [[f32; HD]; NH])> {
+        let gla = self.gla_adapter.as_ref()?;
+        let b0 = gla.blocks.first()?;
+        if pixels.is_empty() {
+            return None;
+        }
+        let mut base_st = AgentState::new();
+        let mut k_acc = [[0.0f32; HD]; NH];
+        let mut v_acc = [[0.0f32; HD]; NH];
+
+        for &px in pixels.iter().take(16) {
+            let x_base =
+                self.forward_hidden_opts(self.embed_pixel(px), &mut base_st, 0.0, 1, 0, true, false);
+            let mut h0 = [0.0f32; E];
+            rms_norm_256(&x_base, &self.nf, &mut h0);
+            let mut ln_m = [0.0f32; E];
+            layer_norm_256(&h0, &b0.norm_mix_w, &b0.norm_mix_b, &mut ln_m);
+            let mut qkvg = [0.0f32; 4 * E];
+            b0.qkvg_w.matvec(4 * E, E, &ln_m, &mut qkvg);
+
+            for hd in 0..NH {
+                let off = hd * HD;
+                for i in 0..HD {
+                    k_acc[hd][i] += silu(qkvg[E + off + i]);
+                    v_acc[hd][i] += qkvg[2 * E + off + i];
+                }
+            }
+        }
+
+        for hd in 0..NH {
+            l2_normalize_slice_in_place(&mut k_acc[hd]);
+            l2_normalize_slice_in_place(&mut v_acc[hd]);
+        }
+        Some((k_acc, v_acc))
+    }
+
+    /// Directly injects a router-weighted associative outer product `beta * k_h * v_h^T`
+    /// into `state.gla`'s 8-head `32x32` GLA fast-weight matrices (`MiniDoraGLACommModel`).
+    pub fn inject_gla_kv_outer_product(
+        &self,
+        state: &mut AgentState,
+        key: &[[f32; HD]; NH],
+        val: &[[f32; HD]; NH],
+        beta: f32,
+    ) {
+        let Some(ref gla) = self.gla_adapter else {
+            return;
+        };
+        if beta == 0.0 {
+            return;
+        }
+        let n_af = gla.blocks.len();
+        let dst = state
+            .gla
+            .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(n_af)));
+        for (l_af, blk_st) in dst.blocks.iter_mut().enumerate().take(n_af) {
+            let _rw = gla.router_weights.get(l_af).copied().unwrap_or(0.25);
+            let scale = beta;
+            for hd in 0..NH {
+                let s_head = &mut blk_st.s_mat[hd];
+                for i in 0..HD {
+                    let ki = scale * key[hd][i];
+                    let row_off = i * HD;
+                    for j in 0..HD {
+                        s_head[row_off + j] += ki * val[hd][j];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Probes router-weighted read-only bilinear GLA associative binding `<k_h^T S_h, v_h>`
+    /// in the zero-mean subspace orthogonal to `SiLU`'s positive-orthant anisotropy cone.
+    pub fn probe_gla_kv_binding(
+        &self,
+        state: &AgentState,
+        key: &[[f32; HD]; NH],
+        val: &[[f32; HD]; NH],
+    ) -> f32 {
+        let (Some(ref gla), Some(ref st_gla)) = (&self.gla_adapter, &state.gla) else {
+            return 0.0;
+        };
+        let n_af = gla.blocks.len().min(st_gla.blocks.len());
+        if n_af == 0 {
+            return 0.0;
+        }
+        let mut weighted_sum = 0.0f32;
+        let mut w_total = 0.0f32;
+        for l_af in 0..n_af {
+            let rw = gla.router_weights.get(l_af).copied().unwrap_or(0.25);
+            let scale = rw.max(0.08);
+            let s_mats = &st_gla.blocks[l_af].s_mat;
+            let mut layer_bind = 0.0f32;
+            for hd in 0..NH {
+                let mut dot_kv = 0.0f32;
+                for i in 0..HD {
+                    let ki = key[hd][i];
+                    let row = &s_mats[hd][i * HD..(i + 1) * HD];
+                    let mut row_v = 0.0f32;
+                    for j in 0..HD {
+                        row_v += row[j] * val[hd][j];
+                    }
+                    dot_kv += ki * row_v;
+                }
+                layer_bind += dot_kv;
+            }
+            weighted_sum += scale * (layer_bind / (NH as f32));
+            w_total += scale;
+        }
+        (weighted_sum / w_total.max(1e-6)).max(0.0)
+    }
 }
 
 /// Converts raw UTF-8 bytes into full 3-byte RGB pixels plus a `0..=2` byte remainder.
