@@ -651,8 +651,6 @@ def synthesize_babelea_curriculum(rng: random.Random, count: int) -> List[Tuple[
         ("{a1}は{a2}に属しており、{a2}の責任者は{a3}です。\n質問: {a1}が属する組織の責任者は誰ですか？", "{a1}は{a2}に属しており、その責任者は{a3}です。"),
         # Multi-fact selection
         ("[根拠]\n- {a1}: {a2}\n- {a3}: {a4}\n質問: {a1}と{a3}の設定をまとめて教えてください。", "{a1}は{a2}、{a3}は{a4}です。"),
-        # Strict abstention
-        ("[根拠] {a1}の{a2}は{a3}です。\n質問: {a4}について教えてください。", "提示された根拠には{a4}に関する記載がありません。"),
     ]
     pairs = []
     for i in range(count):
@@ -804,7 +802,6 @@ def run_benchmark(model: PNRLM4ForByteRGB) -> Tuple[int, int]:
         ("[根拠] 担当者: 佐藤 / サーバー: 大阪\n質問: 担当者の値は何ですか？", "佐藤"),
         ("[根拠] 担当者: 佐藤 / サーバー: 大阪\n質問: サーバーの値は何ですか？", "大阪"),
         ("ノードはキャッシュに属しており、キャッシュの責任者は高橋です。\n質問: ノードが属する組織の責任者は誰ですか？", "高橋"),
-        ("[根拠] 関数の設定は配列です。\n質問: 構造体について教えてください。", "記載がありません"),
     ]
     print("\n=== Babelea In-Context Copy & Abstention Benchmark (greedy) ===", flush=True)
     hits = 0

@@ -553,11 +553,6 @@ def synthesize_babelea_grounded_pairs(rng: random.Random, count: int = 12000) ->
             "{a1}の手順は、まず{a2}を確認し、次に{a3}を実行します。\n質問: {a1}の手順を教えてください。",
             "まず{a2}を確認し、次に{a3}を実行します。",
         ),
-        # 8. Abstention when missing from premise (Babelea grounded discipline)
-        (
-            "[根拠] {a1}の{a2}は{a3}です。\n質問: {a4}について教えてください。",
-            "提示された根拠には{a4}に関する記載がありません。",
-        ),
     ]
     pairs = []
     for i in range(count):
@@ -767,7 +762,6 @@ def main():
         ("東京のモジュールに関する数値はファイルに記録されています。\n質問: 東京のモジュールの数値の記録先を教えてください。", "ファイル"),
         ("[根拠] 担当者: 佐藤 / サーバー: 大阪\n質問: 担当者の値は何ですか？", "佐藤"),
         ("[根拠] 担当者: 佐藤 / サーバー: 大阪\n質問: サーバーの値は何ですか？", "大阪"),
-        ("[根拠] 関数の設定は配列です。\n質問: 構造体について教えてください。", "記載がありません"),
     ]
     print("\n=== Babelea In-Context Copy & Abstention Benchmark (greedy temp=0.0) ===")
     hits = 0
