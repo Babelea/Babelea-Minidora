@@ -215,7 +215,10 @@ pub struct GlaCommAdapter {
 
 #[derive(Debug)]
 pub struct Pnrlm4Model {
-    pub e0: Vec<f32>, // (256, 256)
+    pub dim: usize,   // active embedding dim (128 for 1M, 256 for 3.42M/8.17M; <= E)
+    pub mf: usize,    // active FFN inner dim (384 for 1M, 768 for 3.42M/8.17M; <= MF)
+    pub nh: usize,    // active recurrent heads = dim / HD (4 for 1M, 8 for 3.42M/8.17M)
+    pub e0: Vec<f32>, // (V, dim)
     pub e1: Vec<f32>, // (256, 256)
     pub e2: Vec<f32>, // (256, 256)
     pub blocks: [Pnrlm4Block; NL],
@@ -233,36 +236,65 @@ pub struct Pnrlm4Model {
 
 impl Pnrlm4Model {
     pub fn from_safetensors(st: &SafeTensors) -> Result<Self, String> {
-        let e0 = st.require("e0", &[V, E])?.to_vec();
-        let e1 = st.require("e1", &[V, E])?.to_vec();
-        let e2 = st.require("e2", &[V, E])?.to_vec();
-        let nf = to_arr_256(st.require("nf", &[E])?);
-        let cr = st.require("cr", &[V, E])?.to_vec();
-        let cg = st.require("cg", &[V, E])?.to_vec();
-        let wr = st.require("wr", &[V, E])?.to_vec();
+        let nf_t = st
+            .tensors
+            .get("nf")
+            .ok_or_else(|| "missing tensor nf".to_string())?;
+        if nf_t.shape.len() != 1 {
+            return Err(format!("invalid nf shape {:?}", nf_t.shape));
+        }
+        let dim = nf_t.shape[0];
+        if dim == 0 || dim > E || dim % HD != 0 {
+            return Err(format!(
+                "unsupported embedding dim {dim} (must be non-zero multiple of {HD}, <= {E})"
+            ));
+        }
+        let nh = dim / HD;
+        let wd0_t = st
+            .tensors
+            .get("blks.0.wd")
+            .ok_or_else(|| "missing tensor blks.0.wd".to_string())?;
+        if wd0_t.shape.len() != 2 || wd0_t.shape[0] != dim {
+            return Err(format!(
+                "invalid blks.0.wd shape {:?} for dim={dim}",
+                wd0_t.shape
+            ));
+        }
+        let mf = wd0_t.shape[1];
+        if mf == 0 || mf > MF {
+            return Err(format!("unsupported FFN dim mf={mf} (must be 1..={MF})"));
+        }
+
+        let e0 = st.require("e0", &[V, dim])?.to_vec();
+        let e1 = st.require("e1", &[V, dim])?.to_vec();
+        let e2 = st.require("e2", &[V, dim])?.to_vec();
+        let nf = to_arr_padded(st.require("nf", &[dim])?);
+        let cr = st.require("cr", &[V, dim])?.to_vec();
+        let cg = st.require("cg", &[V, dim])?.to_vec();
+        let wr = st.require("wr", &[V, dim])?.to_vec();
         let br = to_arr_256(st.require("br", &[V])?);
-        let wg = st.require("wg", &[V, E])?.to_vec();
+        let wg = st.require("wg", &[V, dim])?.to_vec();
         let bg = to_arr_256(st.require("bg", &[V])?);
-        let wb = st.require("wb", &[V, E])?.to_vec();
+        let wb = st.require("wb", &[V, dim])?.to_vec();
         let bb = to_arr_256(st.require("bb", &[V])?);
 
         let mut blocks_vec = Vec::with_capacity(NL);
         for l in 0..NL {
-            let la = st.require(&format!("blks.{l}.la"), &[E])?;
+            let la = st.require(&format!("blks.{l}.la"), &[dim])?;
             let mut a = [0.0f32; E];
-            for d in 0..E {
+            for d in 0..dim {
                 a[d] = sigmoid(la[d]);
             }
             blocks_vec.push(Pnrlm4Block {
                 a,
-                n1: to_arr_256(st.require(&format!("blks.{l}.n1"), &[E])?),
-                n2: to_arr_256(st.require(&format!("blks.{l}.n2"), &[E])?),
-                wi: WeightBuf::from_st(st, &format!("blks.{l}.wi"), &[E, E])?,
-                wo: WeightBuf::from_st(st, &format!("blks.{l}.wo"), &[E, E])?,
-                u_kern: st.require(&format!("blks.{l}.U"), &[NH, RK, HD])?.to_vec(),
-                w_kern: st.require(&format!("blks.{l}.W"), &[NH, RK, HD])?.to_vec(),
-                wgu: WeightBuf::from_st(st, &format!("blks.{l}.wgu"), &[2 * MF, E])?,
-                wd: WeightBuf::from_st(st, &format!("blks.{l}.wd"), &[E, MF])?,
+                n1: to_arr_padded(st.require(&format!("blks.{l}.n1"), &[dim])?),
+                n2: to_arr_padded(st.require(&format!("blks.{l}.n2"), &[dim])?),
+                wi: WeightBuf::from_st(st, &format!("blks.{l}.wi"), &[dim, dim])?,
+                wo: WeightBuf::from_st(st, &format!("blks.{l}.wo"), &[dim, dim])?,
+                u_kern: st.require(&format!("blks.{l}.U"), &[nh, RK, HD])?.to_vec(),
+                w_kern: st.require(&format!("blks.{l}.W"), &[nh, RK, HD])?.to_vec(),
+                wgu: WeightBuf::from_st(st, &format!("blks.{l}.wgu"), &[2 * mf, dim])?,
+                wd: WeightBuf::from_st(st, &format!("blks.{l}.wd"), &[dim, mf])?,
             });
         }
         let blocks: [Pnrlm4Block; NL] = blocks_vec
@@ -271,6 +303,11 @@ impl Pnrlm4Model {
 
         // Auto-detect optional `MiniDoraGLACommModel` (`8.17M`, 131 tensors) adapter layers
         let gla_adapter = if st.tensors.contains_key("comm_router.layer_logits") {
+            if dim != E {
+                return Err(format!(
+                    "MiniDoraGLACommModel adapter requires dim={E}, got dim={dim}"
+                ));
+            }
             let mut n_af = 0usize;
             while st
                 .tensors
@@ -346,6 +383,9 @@ impl Pnrlm4Model {
         };
 
         Ok(Self {
+            dim,
+            mf,
+            nh,
             e0,
             e1,
             e2,
@@ -377,7 +417,11 @@ impl Pnrlm4Model {
     }
 
     pub fn param_count(&self) -> usize {
-        let base = 3_420_160usize;
+        let d = self.dim;
+        let mf = self.mf;
+        let nh = self.nh;
+        let per_blk = 3 * d + 2 * d * d + 2 * nh * RK * HD + 2 * mf * d + d * mf;
+        let base = 3 * V * d + NL * per_blk + d + 5 * V * d + 3 * V;
         if let Some(ref gla) = self.gla_adapter {
             let per_af = E * 2 // norm_conv
                 + E * AF_CONV_K + E // conv
@@ -406,10 +450,12 @@ impl Pnrlm4Model {
     }
 
     pub fn runtime_weight_bytes(&self) -> usize {
-        let fixed_f32_elems = (V * E * 3) + E + (V * E * 5) + (V * 3);
+        let d = self.dim;
+        let nh = self.nh;
+        let fixed_f32_elems = (V * d * 3) + d + (V * d * 5) + (V * 3);
         let mut base_bytes = fixed_f32_elems * 4;
         for blk in &self.blocks {
-            base_bytes += (E * 3 + NH * RK * HD * 2) * 4;
+            base_bytes += (d * 3 + nh * RK * HD * 2) * 4;
             base_bytes += blk.wi.byte_len()
                 + blk.wo.byte_len()
                 + blk.wgu.byte_len()
@@ -487,7 +533,7 @@ impl Pnrlm4Model {
                         false,
                     );
                     let mut h0 = [0.0f32; E];
-                    rms_norm_256(&x_base, &self.nf, &mut h0);
+                    rms_norm_dyn(&x_base, &self.nf, &mut h0, self.dim);
                     let mut q_full = [0.0f32; E];
                     if let Some(ref gla_cfg) = self.gla_adapter {
                         let b0 = &gla_cfg.blocks[0];
@@ -499,12 +545,12 @@ impl Pnrlm4Model {
                             q_full[d] = silu(qkvg[d]);
                         }
                     } else {
-                        for d in 0..E {
+                        for d in 0..self.dim {
                             q_full[d] = silu(h0[d]);
                         }
                     }
                     let s_l0 = &persist_gla.blocks[0].s_mat;
-                    for hd in 0..NH {
+                    for hd in 0..self.nh {
                         let off = hd * HD;
                         let q_h = &q_full[off..off + HD];
                         let mut out_sq = 0.0f32;
@@ -525,11 +571,11 @@ impl Pnrlm4Model {
             let hf = self.apply_final_norm(&xf);
             let hn = &null_traj[step_i];
             let mut d_sq = 0.0f32;
-            for d in 0..E {
+            for d in 0..self.dim {
                 let diff = hf[d] - hn[d];
                 d_sq += diff * diff;
             }
-            shift_acc += (d_sq / (E as f32)).sqrt();
+            shift_acc += (d_sq / (self.dim as f32)).sqrt();
             last_h_fork = hf;
         }
 
@@ -543,7 +589,7 @@ impl Pnrlm4Model {
     }
 
     pub fn state_bytes_per_agent(&self) -> usize {
-        let base = NL * E * 4;
+        let base = NL * self.dim * 4;
         if let Some(ref gla) = self.gla_adapter {
             base + gla.blocks.len() * (AF_CONV_HIST * E + NH * HD * HD) * 4
         } else {
@@ -565,11 +611,12 @@ impl Pnrlm4Model {
     }
 
     fn embed_pixel(&self, rgb: [u8; 3]) -> [f32; E] {
+        let dim = self.dim;
         let mut x = [0.0f32; E];
-        let r_off = (rgb[0] as usize) * E;
-        let g_off = (rgb[1] as usize) * E;
-        let b_off = (rgb[2] as usize) * E;
-        for d in 0..E {
+        let r_off = (rgb[0] as usize) * dim;
+        let g_off = (rgb[1] as usize) * dim;
+        let b_off = (rgb[2] as usize) * dim;
+        for d in 0..dim {
             x[d] = self.e0[r_off + d] + self.e1[g_off + d] + self.e2[b_off + d];
         }
         x
@@ -610,6 +657,9 @@ impl Pnrlm4Model {
         output: bool,
         run_gla: bool,
     ) -> [f32; E] {
+        let dim = self.dim;
+        let mf = self.mf;
+        let nh = self.nh;
         let has_gla = run_gla && self.gla_adapter.is_some();
         let mut normed = [0.0f32; E];
         let mut u = [0.0f32; E];
@@ -619,13 +669,13 @@ impl Pnrlm4Model {
         let mut mlp_out = [0.0f32; E];
 
         for (l_idx, blk) in self.blocks.iter().enumerate() {
-            rms_norm_256(&x, &blk.n1, &mut normed);
-            blk.wi.matvec(E, E, &normed, &mut u);
+            rms_norm_dyn(&x, &blk.n1, &mut normed, dim);
+            blk.wi.matvec(dim, dim, &normed[..dim], &mut u[..dim]);
 
             let h = &mut state.layers[l_idx];
             let layer_seed = seed.wrapping_add((l_idx as u64) * 1009);
 
-            for hd in 0..NH {
+            for hd in 0..nh {
                 let d_base = hd * HD;
                 let k_base = hd * RK * HD;
                 let mut q = [0.0f32; RK];
@@ -645,7 +695,7 @@ impl Pnrlm4Model {
                     }
                     let c = rec.tanh();
                     let z = if noise > 0.0 {
-                        let idx = (agent_id * E + d) as u64;
+                        let idx = (agent_id * dim + d) as u64;
                         let mut rg = ((layer_seed ^ idx.wrapping_mul(2_654_435_761)) as u32) | 1u32;
                         c + cuda_xorshift_noise(&mut rg) * noise
                     } else {
@@ -657,23 +707,23 @@ impl Pnrlm4Model {
             }
 
             // Intermediate prefill pixels can skip the last PNRLM4 block's tail ONLY when no
-            // stateful GLA adapter sits downstream (`3.42M` mode).
+            // stateful GLA adapter sits downstream (`1M` / `3.42M` mode).
             if l_idx == NL - 1 && !output && !has_gla {
                 break;
             }
 
-            blk.wo.matvec(E, E, h, &mut wo_out);
-            for d in 0..E {
+            blk.wo.matvec(dim, dim, &h[..dim], &mut wo_out[..dim]);
+            for d in 0..dim {
                 x[d] += wo_out[d];
             }
 
-            rms_norm_256(&x, &blk.n2, &mut normed);
-            blk.wgu.matvec(2 * MF, E, &normed, &mut gv);
-            for m in 0..MF {
-                swiglu[m] = silu(gv[m]) * gv[MF + m];
+            rms_norm_dyn(&x, &blk.n2, &mut normed, dim);
+            blk.wgu.matvec(2 * mf, dim, &normed[..dim], &mut gv[..2 * mf]);
+            for m in 0..mf {
+                swiglu[m] = silu(gv[m]) * gv[mf + m];
             }
-            blk.wd.matvec(E, MF, &swiglu, &mut mlp_out);
-            for d in 0..E {
+            blk.wd.matvec(dim, mf, &swiglu[..mf], &mut mlp_out[..dim]);
+            for d in 0..dim {
                 x[d] += mlp_out[d];
             }
         }
@@ -813,7 +863,7 @@ impl Pnrlm4Model {
     pub fn slow_channel_coords(&self, thresh: f32) -> Vec<(usize, usize)> {
         let mut coords = Vec::new();
         for (l, blk) in self.blocks.iter().enumerate() {
-            for (d, &ad) in blk.a.iter().enumerate() {
+            for (d, &ad) in blk.a[..self.dim].iter().enumerate() {
                 if ad >= thresh {
                     coords.push((l, d));
                 }
@@ -821,7 +871,7 @@ impl Pnrlm4Model {
         }
         if coords.is_empty() {
             for (l, blk) in self.blocks.iter().enumerate() {
-                let mut idx_a: Vec<(usize, f32)> = blk.a.iter().copied().enumerate().collect();
+                let mut idx_a: Vec<(usize, f32)> = blk.a[..self.dim].iter().copied().enumerate().collect();
                 idx_a.sort_unstable_by(|x, y| y.1.total_cmp(&x.1));
                 for &(d, _) in idx_a.iter().take(4) {
                     coords.push((l, d));
@@ -847,8 +897,8 @@ impl Pnrlm4Model {
             for &px in pixels {
                 x_last = self.forward_hidden_opts(self.embed_pixel(px), &mut state, 0.0, 1, 0, true, false);
                 let mut h_norm = [0.0f32; E];
-                rms_norm_256(&x_last, &self.nf, &mut h_norm);
-                for d in 0..E {
+                rms_norm_dyn(&x_last, &self.nf, &mut h_norm, self.dim);
+                for d in 0..self.dim {
                     mean_traj[d] += h_norm[d] * inv_len;
                 }
                 l2_normalize_in_place(&mut h_norm);
@@ -874,24 +924,25 @@ impl Pnrlm4Model {
 
     /// Evaluates exact sub-byte conditional log-probabilities `(log p(r), log p(g|r), log p(b|r,g))`.
     pub fn rgb_triple_log_probs(&self, h_normed: &[f32; E], rgb: [u8; 3]) -> [f32; 3] {
+        let dim = self.dim;
         let mut logits = [0.0f32; V];
-        matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+        matvec_bias(&self.wr, V, dim, &h_normed[..dim], &self.br, &mut logits);
         let lp_r = log_softmax_at(&logits, rgb[0] as usize);
 
         let mut rh = [0.0f32; E];
-        let r_off = (rgb[0] as usize) * E;
-        for d in 0..E {
+        let r_off = (rgb[0] as usize) * dim;
+        for d in 0..dim {
             rh[d] = h_normed[d] + self.cr[r_off + d];
         }
-        matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+        matvec_bias(&self.wg, V, dim, &rh[..dim], &self.bg, &mut logits);
         let lp_g = log_softmax_at(&logits, rgb[1] as usize);
 
         let mut rgh = [0.0f32; E];
-        let g_off = (rgb[1] as usize) * E;
-        for d in 0..E {
+        let g_off = (rgb[1] as usize) * dim;
+        for d in 0..dim {
             rgh[d] = rh[d] + self.cg[g_off + d];
         }
-        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        matvec_bias(&self.wb, V, dim, &rgh[..dim], &self.bb, &mut logits);
         let lp_b = log_softmax_at(&logits, rgb[2] as usize);
 
         [lp_r, lp_g, lp_b]
@@ -905,7 +956,7 @@ impl Pnrlm4Model {
         if let Some(ref gla) = self.gla_adapter {
             layer_norm_256(x_unscaled, &gla.router_norm_w, &gla.router_norm_b, &mut out);
         } else {
-            rms_norm_256(x_unscaled, &self.nf, &mut out);
+            rms_norm_dyn(x_unscaled, &self.nf, &mut out, self.dim);
         }
         out
     }
@@ -919,34 +970,35 @@ impl Pnrlm4Model {
         topk: usize,
         forced_prefix: &[u8],
     ) -> [u8; 3] {
+        let dim = self.dim;
         let mut logits = [0.0f32; V];
 
         let r = if !forced_prefix.is_empty() {
             forced_prefix[0]
         } else {
-            matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+            matvec_bias(&self.wr, V, dim, &h_normed[..dim], &self.br, &mut logits);
             sample_topk(&logits, rng, temp, topk)
         };
 
         let mut rh = [0.0f32; E];
-        let r_off = (r as usize) * E;
-        for d in 0..E {
+        let r_off = (r as usize) * dim;
+        for d in 0..dim {
             rh[d] = h_normed[d] + self.cr[r_off + d];
         }
 
         let g = if forced_prefix.len() >= 2 {
             forced_prefix[1]
         } else {
-            matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+            matvec_bias(&self.wg, V, dim, &rh[..dim], &self.bg, &mut logits);
             sample_topk(&logits, rng, temp, topk)
         };
 
         let mut rgh = [0.0f32; E];
-        let g_off = (g as usize) * E;
-        for d in 0..E {
+        let g_off = (g as usize) * dim;
+        for d in 0..dim {
             rgh[d] = rh[d] + self.cg[g_off + d];
         }
-        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        matvec_bias(&self.wb, V, dim, &rgh[..dim], &self.bb, &mut logits);
         let b = sample_topk(&logits, rng, temp, topk);
 
         [r, g, b]
@@ -982,10 +1034,11 @@ impl Pnrlm4Model {
             lg[0x7F] = -1.0e9;
         };
 
+        let dim = self.dim;
         let r = if !forced_prefix.is_empty() {
             forced_prefix[0]
         } else {
-            matvec_bias(&self.wr, V, E, h_normed, &self.br, &mut logits);
+            matvec_bias(&self.wr, V, dim, &h_normed[..dim], &self.br, &mut logits);
             for i in 0..V {
                 logits[i] += boost[i];
             }
@@ -994,15 +1047,15 @@ impl Pnrlm4Model {
         };
 
         let mut rh = [0.0f32; E];
-        let r_off = (r as usize) * E;
-        for d in 0..E {
+        let r_off = (r as usize) * dim;
+        for d in 0..dim {
             rh[d] = h_normed[d] + self.cr[r_off + d];
         }
 
         let g = if forced_prefix.len() >= 2 {
             forced_prefix[1]
         } else {
-            matvec_bias(&self.wg, V, E, &rh, &self.bg, &mut logits);
+            matvec_bias(&self.wg, V, dim, &rh[..dim], &self.bg, &mut logits);
             if !cands.is_empty() {
                 ByteEngramCursor::compute_g_boosts(&cands, r, &mut boost);
                 for i in 0..V {
@@ -1014,11 +1067,11 @@ impl Pnrlm4Model {
         };
 
         let mut rgh = [0.0f32; E];
-        let g_off = (g as usize) * E;
-        for d in 0..E {
+        let g_off = (g as usize) * dim;
+        for d in 0..dim {
             rgh[d] = rh[d] + self.cg[g_off + d];
         }
-        matvec_bias(&self.wb, V, E, &rgh, &self.bb, &mut logits);
+        matvec_bias(&self.wb, V, dim, &rgh[..dim], &self.bb, &mut logits);
         if !cands.is_empty() {
             ByteEngramCursor::compute_b_boosts(&cands, r, g, &mut boost);
             for i in 0..V {
@@ -1037,7 +1090,7 @@ impl Pnrlm4Model {
         h_normed: &[f32; E],
         out_logits: &mut [f32; V],
     ) -> (f32, u8) {
-        matvec_bias(&self.wr, V, E, h_normed, &self.br, out_logits);
+        matvec_bias(&self.wr, V, self.dim, &h_normed[..self.dim], &self.br, out_logits);
         for (b, v) in out_logits.iter_mut().enumerate().take(0x20) {
             if b != 0x0A && b != 0x09 {
                 *v = -1.0e9;
@@ -1124,8 +1177,8 @@ impl Pnrlm4Model {
                     false,
                 );
                 let mut h0 = [0.0f32; E];
-                rms_norm_256(&x_base, &self.nf, &mut h0);
-                for hd in 0..NH {
+                rms_norm_dyn(&x_base, &self.nf, &mut h0, self.dim);
+                for hd in 0..self.nh {
                     let off = hd * HD;
                     for i in 0..HD {
                         k_acc[hd][i] += silu(h0[off + i]);
@@ -1542,6 +1595,23 @@ pub fn rms_norm_256(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E]) {
 }
 
 #[inline]
+pub fn rms_norm_dyn(x: &[f32; E], weight: &[f32; E], out: &mut [f32; E], dim: usize) {
+    if dim == E {
+        rms_norm_256(x, weight, out);
+        return;
+    }
+    let mut sum_sq = 0.0f32;
+    for &v in &x[..dim] {
+        sum_sq += v * v;
+    }
+    let inv_rms = 1.0 / ((sum_sq / (dim as f32)) + RMS_EPS).sqrt();
+    for d in 0..dim {
+        out[d] = x[d] * inv_rms * weight[d];
+    }
+    out[dim..].fill(0.0);
+}
+
+#[inline]
 pub fn layer_norm_256(
     x: &[f32; E],
     weight: &[f32; E],
@@ -1828,6 +1898,13 @@ fn to_arr_256(slice: &[f32]) -> [f32; E] {
     arr
 }
 
+fn to_arr_padded(slice: &[f32]) -> [f32; E] {
+    let mut arr = [0.0f32; E];
+    let n = slice.len().min(E);
+    arr[..n].copy_from_slice(&slice[..n]);
+    arr
+}
+
 #[derive(Clone, Debug)]
 pub struct XorShift64 {
     state: u64,
@@ -1947,6 +2024,9 @@ mod tests {
         let mut rng = XorShift64::new(123);
         let mut weights = |n| (0..n).map(|_| (rng.next_f32() - 0.5) * 0.1).collect();
         Pnrlm4Model {
+            dim: E,
+            mf: MF,
+            nh: NH,
             e0: weights(V * E),
             e1: weights(V * E),
             e2: weights(V * E),
@@ -2191,5 +2271,75 @@ mod tests {
             snap.map(f32::to_bits),
             "probe_gla_associative_energy must not mutate persistent AgentState"
         );
+    }
+
+    #[test]
+    fn dynamic_dim_128_1m_model_forward_and_decode_work() {
+        let dim = 128usize;
+        let mf = 384usize;
+        let nh = dim / HD;
+        let mut rng = XorShift64::new(202604);
+        let mut weights = |n| (0..n).map(|_| (rng.next_f32() - 0.5) * 0.1).collect();
+        let mut a_arr = [0.0f32; E];
+        let mut ones = [0.0f32; E];
+        for d in 0..dim {
+            a_arr[d] = 0.75;
+            ones[d] = 1.0;
+        }
+        let model = Pnrlm4Model {
+            dim,
+            mf,
+            nh,
+            e0: weights(V * dim),
+            e1: weights(V * dim),
+            e2: weights(V * dim),
+            blocks: std::array::from_fn(|_| Pnrlm4Block {
+                a: a_arr,
+                n1: ones,
+                n2: ones,
+                wi: WeightBuf::F32(weights(dim * dim)),
+                wo: WeightBuf::F32(weights(dim * dim)),
+                u_kern: weights(nh * RK * HD),
+                w_kern: weights(nh * RK * HD),
+                wgu: WeightBuf::F32(weights(2 * mf * dim)),
+                wd: WeightBuf::F32(weights(dim * mf)),
+            }),
+            nf: ones,
+            gla_adapter: None,
+            cr: weights(V * dim),
+            cg: weights(V * dim),
+            wr: weights(V * dim),
+            br: [0.0; V],
+            wg: weights(V * dim),
+            bg: [0.0; V],
+            wb: weights(V * dim),
+            bb: [0.0; V],
+        };
+        assert_eq!(model.param_count(), 989_568);
+        assert_eq!(model.state_bytes_per_agent(), 2048);
+
+        let px = pack_aligned_rgb3("Babelea Minidora 1M テスト");
+        let mut st = AgentState::new();
+        let x = model.encode_pixels_unscaled(&px, &mut st, 0.0, 42, 0);
+        assert!(x[..dim].iter().all(|v| v.is_finite()));
+        assert!(x[dim..].iter().all(|&v| v == 0.0));
+        assert!(st.layers.iter().all(|l| l[dim..].iter().all(|&v| v == 0.0)));
+
+        let h = model.apply_final_norm(&x);
+        assert!(h[..dim].iter().all(|v| v.is_finite()));
+        assert!(h[dim..].iter().all(|&v| v == 0.0));
+
+        let lp = model.rgb_triple_log_probs(&h, [0xE3, 0x81, 0x82]);
+        assert!(lp.iter().all(|v| v.is_finite() && *v <= 0.0));
+
+        let mut logits = [0.0f32; V];
+        let (ent, _best_r) = model.r_channel_logits_and_entropy(&h, &mut logits);
+        assert!(ent.is_finite() && ent >= 0.0);
+
+        let mut dec_rng = XorShift64::new(7);
+        let _rgb = model.decode_rgb(&h, &mut dec_rng, 0.0, 1, &[]);
+        let slow = model.slow_channel_coords(0.95);
+        assert_eq!(slow.len(), NL * 4);
+        assert!(slow.iter().all(|&(_, d)| d < dim));
     }
 }
