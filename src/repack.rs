@@ -1258,3 +1258,8 @@ mod tests {
         assert!(out.total_tokens <= cfg.budget_tokens);
     }
 }
+
+pub mod reflex;
+pub mod chase_dp;
+pub mod modal_packer;
+pub mod kv_delta;

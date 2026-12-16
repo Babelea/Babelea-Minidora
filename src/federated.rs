@@ -1494,3 +1494,7 @@ mod tests {
         assert!(weak_single.pack.hits.is_empty());
     }
 }
+
+pub mod epistemic_diff;
+pub mod epistemic_merge;
+pub mod peer_handoff;
