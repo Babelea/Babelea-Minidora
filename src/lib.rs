@@ -61,6 +61,9 @@ mod tests {
             });
         }
         Pnrlm4Model {
+            dim: E,
+            mf: MF,
+            nh: NH,
             e0: vec![0.02; V * E],
             e1: vec![0.02; V * E],
             e2: vec![0.02; V * E],

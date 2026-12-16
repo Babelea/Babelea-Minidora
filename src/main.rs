@@ -557,10 +557,13 @@ fn main() {
     if sub == "inspect" {
         let slow = model.slow_channel_coords(profile.slow_decay_thresh);
         println!(
-            "file: {} ({:.2} MiB on-disk)\narchitecture: {}\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent base F32 ({} KiB/agent .bswarm FP16, +32 KiB lazy Virtual GLA on 3.42M)\nslow_channels (a >= {:.2}): {}/1024 dims",
+            "file: {} ({:.2} MiB on-disk)\narchitecture: {} (dim={}, mf={}, heads={})\ntensors: {} ({})\ntotal_params: {} (runtime weights={:.2} MiB, native_f16c={}, 100% frozen)\nagent_state: {} KiB/agent base F32 ({} KiB/agent .bswarm FP16, +32 KiB lazy Virtual GLA)\nslow_channels (a >= {:.2}): {}/{} dims",
             w_path.display(),
             disk_mib,
             model.arch_name(),
+            model.dim,
+            model.mf,
+            model.nh,
             tensor_count,
             dtype_summary,
             total_params,
@@ -569,7 +572,8 @@ fn main() {
             model.state_bytes_per_agent() / 1024,
             model.state_bytes_per_agent() / 2048,
             profile.slow_decay_thresh,
-            slow.len()
+            slow.len(),
+            NL * model.dim
         );
         if let Some(ref gla) = model.gla_adapter {
             println!(
@@ -579,17 +583,18 @@ fn main() {
             );
         }
         for (l, blk) in model.blocks.iter().enumerate() {
-            let mut sorted_a = blk.a.to_vec();
+            let dim = model.dim;
+            let mut sorted_a = blk.a[..dim].to_vec();
             sorted_a.sort_by(|a, b| a.total_cmp(b));
-            let med = 0.5 * (sorted_a[127] + sorted_a[128]);
-            let n_slow = blk
-                .a
+            let mid = dim / 2;
+            let med = 0.5 * (sorted_a[mid - 1] + sorted_a[mid]);
+            let n_slow = blk.a[..dim]
                 .iter()
                 .filter(|&&x| x >= profile.slow_decay_thresh)
                 .count();
             println!(
-                "  layer {l}: decay min={:.4} median={:.4} max={:.4} slow(>={:.2})={n_slow}/256",
-                sorted_a[0], med, sorted_a[255], profile.slow_decay_thresh
+                "  layer {l}: decay min={:.4} median={:.4} max={:.4} slow(>={:.2})={n_slow}/{dim}",
+                sorted_a[0], med, sorted_a[dim - 1], profile.slow_decay_thresh
             );
         }
         return;
@@ -1124,6 +1129,9 @@ fn dummy_pnrlm4_model() -> Pnrlm4Model {
     bb[b'c' as usize] = 4.0;
 
     Pnrlm4Model {
+        dim: E,
+        mf: MF,
+        nh: NH,
         e0: vec![0.01; V * E],
         e1: vec![0.01; V * E],
         e2: vec![0.01; V * E],

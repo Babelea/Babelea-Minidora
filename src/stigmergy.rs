@@ -1355,6 +1355,9 @@ mod tests {
             wd: WeightBuf::F32(vec![0.01; E * 768]),
         });
         Pnrlm4Model {
+            dim: E,
+            mf: crate::pnrlm4::MF,
+            nh: NH,
             e0: vec![0.02; V * E],
             e1: vec![0.02; V * E],
             e2: vec![0.02; V * E],
