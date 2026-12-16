@@ -466,7 +466,7 @@ pub fn balanced_cluster_ranges(n: usize, fanout: usize) -> Vec<(usize, usize)> {
     if fanout == 0 || n <= fanout {
         return vec![(0, n)];
     }
-    let num_groups = (n + fanout - 1) / fanout;
+    let num_groups = n.div_ceil(fanout);
     (0..num_groups)
         .map(|g| {
             let start = (g * n) / num_groups;
@@ -590,7 +590,7 @@ impl<'a> SwarmEngine<'a> {
     /// Non-shared `private_contexts` are evenly partitioned across all `N` agents into balanced
     /// cohorts, with 1 deterministic anchor agent (`noise = 0.0`) per cohort and scaled stochastic
     /// exploration across sibling agents.
-
+    ///
     /// Grounded QA generation combining arbitrary-N non-shared Swarm states with
     /// Cohort-Weighted Byte-RGB Engram Copy-Pointer (`copy_boost`) and numerically stable Softmax.
     pub fn generate_grounded(
@@ -662,7 +662,7 @@ impl<'a> SwarmEngine<'a> {
                 );
             }
         } else {
-            let chunk_size = (b + hw_threads - 1) / hw_threads;
+            let chunk_size = b.div_ceil(hw_threads);
             std::thread::scope(|s| {
                 for (chunk_idx, (st_chunk, xl_chunk)) in states
                     .chunks_mut(chunk_size)
@@ -774,7 +774,7 @@ impl<'a> SwarmEngine<'a> {
                     );
                 }
             } else {
-                let chunk_size = (b + hw_threads - 1) / hw_threads;
+                let chunk_size = b.div_ceil(hw_threads);
                 std::thread::scope(|s| {
                     for (chunk_idx, (st_chunk, xl_chunk)) in states
                         .chunks_mut(chunk_size)
@@ -991,8 +991,8 @@ impl<'a> SwarmEngine<'a> {
             unsafe impl<T> Sync for SendMutPtr<T> {}
             unsafe impl<T> Send for SendMutPtr<T> {}
 
-            let chunk_size = (b + hw_threads - 1) / hw_threads;
-            let num_workers = (b + chunk_size - 1) / chunk_size;
+            let chunk_size = b.div_ceil(hw_threads);
+            let num_workers = b.div_ceil(chunk_size);
             let x_last_ptr = SendMutPtr(x_last.as_mut_ptr());
             let start_barrier = Barrier::new(num_workers + 1);
             let end_barrier = Barrier::new(num_workers + 1);
@@ -1134,8 +1134,8 @@ pub fn assign_agent_cohort(
     // Contiguous balanced cohort mapping so spatially adjacent agents belong to the same memory
     // cohort (aligning naturally with bottom-up tree reduction!)
     let slot = (ag * n_slots) / total_agents;
-    let cohort_start = (slot * total_agents + n_slots - 1) / n_slots;
-    let next_start = (((slot + 1) * total_agents + n_slots - 1) / n_slots).max(cohort_start + 1);
+    let cohort_start = (slot * total_agents).div_ceil(n_slots);
+    let next_start = ((slot + 1) * total_agents).div_ceil(n_slots).max(cohort_start + 1);
     let rank = ag.saturating_sub(cohort_start);
     let cohort_len = next_start - cohort_start;
     (slot, rank, cohort_len)

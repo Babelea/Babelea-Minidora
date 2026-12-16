@@ -402,7 +402,7 @@ impl Pnrlm4Model {
                 .gla_adapter
                 .as_ref()
                 .and_then(|g| g.blocks.first())
-                .map_or(false, |b| b.qkvg_w.is_f16())
+                .is_some_and(|b| b.qkvg_w.is_f16())
     }
 
     pub fn runtime_weight_bytes(&self) -> usize {
@@ -504,14 +504,14 @@ impl Pnrlm4Model {
                         }
                     }
                     let s_l0 = &persist_gla.blocks[0].s_mat;
-                    for hd in 0..NH {
+                    for (hd, s_head) in s_l0.iter().enumerate().take(NH) {
                         let off = hd * HD;
                         let q_h = &q_full[off..off + HD];
                         let mut out_sq = 0.0f32;
                         for j in 0..HD {
                             let mut acc = 0.0f32;
                             for i in 0..HD {
-                                acc += q_h[i] * s_l0[hd][i * HD + j];
+                                acc += q_h[i] * s_head[i * HD + j];
                             }
                             out_sq += acc * acc;
                         }
@@ -1075,6 +1075,7 @@ impl Pnrlm4Model {
     /// architectures:
     /// - `8.17M` (`MiniDoraGLACommModel`): Layer-0 `qkvg_w` projection (`F16C + AVX2`).
     /// - `3.42M` (`PNRLM4ForByteRGB`): Native 8-head `32`-dim `SiLU(RMSNorm(x))` & top recurrent state.
+    #[allow(clippy::type_complexity)]
     pub fn extract_native_gla_kv_profile(
         &self,
         pixels: &[[u8; 3]],
@@ -1167,8 +1168,8 @@ impl Pnrlm4Model {
         for blk_st in dst.blocks.iter_mut().take(n_af) {
             for hd in 0..NH {
                 let s_head = &mut blk_st.s_mat[hd];
-                for i in 0..HD {
-                    let ki = beta * key[hd][i];
+                for (i, &k_elem) in key[hd].iter().enumerate().take(HD) {
+                    let ki = beta * k_elem;
                     let row_off = i * HD;
                     for j in 0..HD {
                         s_head[row_off + j] += ki * val[hd][j];
@@ -1190,8 +1191,8 @@ impl Pnrlm4Model {
                 .get_or_insert_with(|| Box::new(GlaAgentState::with_layers(1)));
             let s_mats = &mut dst.blocks[0].s_mat;
             for hd in 0..NH {
-                for i in 0..HD {
-                    let ki = 0.40 * k_prof[hd][i];
+                for (i, &k_elem) in k_prof[hd].iter().enumerate().take(HD) {
+                    let ki = 0.40 * k_elem;
                     let row_off = i * HD;
                     for j in 0..HD {
                         s_mats[hd][row_off + j] =
@@ -1222,6 +1223,7 @@ impl Pnrlm4Model {
         }
         let mut weighted_sum = 0.0f32;
         let mut w_total = 0.0f32;
+        #[allow(clippy::needless_range_loop)]
         for l_af in 0..n_af {
             let rw = self
                 .gla_adapter
@@ -1265,9 +1267,7 @@ pub fn align_utf8_rgb3(raw: &[u8]) -> Vec<u8> {
     let pad = (3 - (raw.len() % 3)) % 3;
     let mut out = Vec::with_capacity(raw.len() + pad);
     out.extend_from_slice(raw);
-    for _ in 0..pad {
-        out.push(b' ');
-    }
+    out.resize(raw.len() + pad, b' ');
     out
 }
 

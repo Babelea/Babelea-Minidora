@@ -1,11 +1,11 @@
-# Babelea-Minidora (`v0.8.1`)
+# Babelea-Minidora (`v0.9.0` — Unified `Babelea v0.2.0` Base)
 
-**Minidora-Dedicated Deterministic Exoskeleton, Universal `F16C + AVX2` Half-Bandwidth Engine, Zero-Parameter `8×32×32` Virtual GLA & `.bvocab` Closed-Form Ridge Vocabulary Layer, Codebase AST Call-Graph Distiller & Persistent Heterogeneous Specialist Swarm (`.bswarm` Stigmergy, `N = 1 .. ∞`)** in 100% pure Rust (`[dependencies]` completely empty), wrapping **100% frozen [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)** across all upstream checkpoints automatically:
+**Minidora-Dedicated Deterministic Exoskeleton, Universal `F16C + AVX2` Half-Bandwidth Engine, Zero-Parameter `8×32×32` Virtual GLA & `.bvocab` Closed-Form Ridge Vocabulary Layer, Codebase AST Call-Graph Distiller & Persistent Heterogeneous Specialist Swarm (`.bswarm` Stigmergy, `N = 1 .. ∞`)** built directly on top of the complete **`Babelea v0.2.0`** deterministic token-space knowledge & LSM memory engine (`.bpack` v2, `.bmem` v3, 3-tier LSM `OverlayEngine`, `babelea serve` MCP JSON-RPC 2.0, `passthrough: true` conversational routing), wrapping **100% frozen [`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora)** across all upstream checkpoints automatically:
 
 - **Current Upstream `PNRLM4ForByteRGB` `3.42M` (`3,420,160` params, `48` `F32` tensors, `13.68 MB` on-disk -> **`7.55 MiB` L3-resident `WeightBuf::F16` runtime weights (`-42.1%`)**, latest HF `main` **`b2ff79a2`** Symbolic Rule Grounding SFT & legacy `8dcf5efc`)**: 4-layer Byte-RGB nonlinear low-rank recurrent model (`4 KiB` base state + lazy `32 KiB` **Babelea `8×32×32` Virtual GLA Associative KV Sidecar**, executed via native **`F16C + AVX2 + FMA` `matvec_f16`**).
 - **`MiniDoraGLACommModel` `8.17M` FP16 (`8,172,068` params, `131` tensors: `127` `F16` + `4` `F32`, `15.61 MiB` on-disk / `16.67 MiB` runtime weights, HF `53404e26`) & F32 (`31.19 MiB` -> `16.67 MiB` runtime FP16, HF `1a04148c`)**: Frozen 4-layer `PNRLM4` encoder + 4-layer **Causal Depthwise `Conv1d(k=7)` + 8-Head Gated Linear Attention (`GLA`, $S_t^{(h)} = \alpha_t^{(h)} S_{t-1}^{(h)} + k_t^{(h)} \otimes v_t^{(h)} \in \mathbb{R}^{32 \times 32}$) + SwiGLU (`256 -> 1024 -> 256`)** + `CrossLayerCommRouter` (`156 KiB` F32 / `78 KiB` `.bswarm` FP16 state per agent).
 
-## Key Capabilities (`v0.8.1`, Zero External Crates, Zero Model Training)
+## Key Capabilities (`v0.9.0` — Complete `Babelea v0.2.0` Core + Minidora Exoskeleton)
 
 - **Native FP16 Babelea Dedicated Vocabulary Layer & Universal `8×32×32` Virtual GLA Bank (`src/vocab_layer.rs`, `src/pnrlm4.rs`, `.bvocab`, `vocab-init`, `vocab-ask`, `--vocab`)**: Offloads open-class domain vocabulary, coined terms, and code identifiers onto Babelea without neural gradient descent across **both `3.42M` (`b2ff79a2`) and `8.17M` (`53404e26`)**:
   - **Zero-Parameter `8×32×32` Virtual GLA Associative KV Sidecar on `3.42M`**: Even when running upstream `3.42M` (`PNRLM4ForByteRGB`, which has no neural GLA weights), Babelea attaches a lazy `32 KiB` `8×32×32` outer-product associative KV bank (`AgentState.gla`) populated with zero-mean unit-norm bindings $\beta \, k^{(h)}(w) \otimes v^{(h)}(s)$, achieving exact bilinear target isolation (`0.4500` vs. `0.0000` on live `3.42M` `b2ff79a2`; `0.4946` vs. `0.0703` = `7.04x` on `8.17M` `53404e26`) and powering `.bswarm` specialist GLA readout probing on `3.42M`.
@@ -54,6 +54,17 @@ curl -L -o model.safetensors https://huggingface.co/summerAIO/minidora/resolve/m
   --query '`PersistentSwarmPod::query_stigmergic` から `gla_head_step` までの呼び出し経路は？'
 ```
 
+
+### Unified `Babelea v0.2.0` + `Minidora` CLI
+
+Both `babelea-minidora` and `babelea` binaries expose the complete `Babelea v0.2.0` subcommand suite (`init`, `run`, `export`, `inspect`, `query-pack`, `serve`, `eval-smoke`, `hook`, `pipe`, `sync`, `tune`, `bench`, `mem-ingest`, `mem-decay`, `mem-index`) alongside all Minidora neural/exoskeleton subcommands (`ask`, `answer`, `generate`, `vocab-init`, `vocab-ask`, `swarm-init`, `swarm-ask`, `ingest`, `inject`, and `--weights` / `minidora-*` modes for `inspect`, `pipe`, `tune`, `bench`):
+
+```bash
+# End-to-end Babelea v0.2.0 .bpack pipe (with conversational passthrough: true) -> Minidora Swarm Reader
+./target/release/babelea pipe knowledge.bpack --emit-slots --reason < queries.jsonl \
+  | ./target/release/babelea-minidora pipe --weights model.safetensors
+```
+
 ## Specification & License
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the mathematical specification. Licensed under [MIT](LICENSE).
+See [`docs/SPEC.md`](docs/SPEC.md) for the `Babelea v0.2.0` knowledge-layer specification and [`docs/MINIDORA_SPEC.md`](docs/MINIDORA_SPEC.md) for the Minidora Exoskeleton, Virtual GLA, `.bvocab`, and `.bswarm` mathematical specification. Licensed under [MIT](LICENSE).

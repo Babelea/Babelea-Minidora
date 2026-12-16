@@ -212,7 +212,7 @@ impl PersistentSwarmPod {
                 burn_in_specialist_state(model, sp);
             }
         } else {
-            let chunk_sz = (specialists.len() + hw_threads - 1) / hw_threads;
+            let chunk_sz = specialists.len().div_ceil(hw_threads);
             std::thread::scope(|s| {
                 for chunk in specialists.chunks_mut(chunk_sz) {
                     s.spawn(move || {
@@ -255,7 +255,7 @@ impl PersistentSwarmPod {
                     .0;
             }
         } else {
-            let chunk_sz = (self.specialists.len() + hw_threads - 1) / hw_threads;
+            let chunk_sz = self.specialists.len().div_ceil(hw_threads);
             std::thread::scope(|s| {
                 for (sp_chunk, en_chunk) in self
                     .specialists
@@ -831,8 +831,8 @@ impl PersistentSwarmPod {
             write_str(&mut buf, &sp.domain);
 
             let mut flat_base = Vec::with_capacity(NL * E);
-            for l in 0..NL {
-                flat_base.extend_from_slice(&sp.state.layers[l]);
+            for layer_arr in &sp.state.layers {
+                flat_base.extend_from_slice(layer_arr);
             }
             write_f16_vec(&mut buf, &flat_base);
 
@@ -841,14 +841,14 @@ impl PersistentSwarmPod {
                 buf.extend_from_slice(&(gla.blocks.len() as u32).to_le_bytes());
                 for blk in &gla.blocks {
                     let mut flat_conv = Vec::with_capacity(AF_CONV_HIST * E);
-                    for lag in 0..AF_CONV_HIST {
-                        flat_conv.extend_from_slice(&blk.conv_hist[lag]);
+                    for lag_arr in &blk.conv_hist {
+                        flat_conv.extend_from_slice(lag_arr);
                     }
                     write_f16_vec(&mut buf, &flat_conv);
 
                     let mut flat_s = Vec::with_capacity(NH * HD * HD);
-                    for hd in 0..NH {
-                        flat_s.extend_from_slice(&blk.s_mat[hd]);
+                    for head_arr in &blk.s_mat {
+                        flat_s.extend_from_slice(head_arr);
                     }
                     write_f16_vec(&mut buf, &flat_s);
                 }
@@ -993,7 +993,7 @@ fn slot_defines_ident(sl: &SpecialistSlot, ident: &str) -> bool {
         if has_qual {
             ds == ident
         } else {
-            ds == ident || ds.rsplit("::").next().map_or(false, |d_short| d_short == short)
+            ds == ident || ds.rsplit("::").next().is_some_and(|d_short| d_short == short)
         }
     })
 }
@@ -1145,7 +1145,7 @@ fn extract_code_identifiers_from_query(query: &str) -> Vec<String> {
                         || existing
                             .rsplit("::")
                             .next()
-                            .map_or(false, |sh| sh == tok)
+                            .is_some_and(|sh| sh == tok)
                 })
             {
                 out.push(tok);

@@ -14,7 +14,7 @@ use crate::babelea::{is_gated_insufficient, DEFAULT_ABSTENTION_JA};
 use crate::engram::DEFAULT_COPY_BOOST;
 use crate::neveremem::{estimate_o200k_tokens, InjectionPack};
 use crate::reasoning::{
-    compute_whitened_span_maxsim, count_cross_script_phonetic_hits, discover_multihop_chains,
+    compute_whitened_span_maxsim_fixed, count_cross_script_phonetic_hits, discover_multihop_chains,
     extract_phonetic_tokens, is_symbolic_calc_query, synthesize_coordinated_multiclause,
     synthesize_symbolic_candidates, violates_possessive_target_u4,
 };
@@ -158,12 +158,7 @@ pub enum SlotRole {
     Intention,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StyleRegister {
-    PoliteJa,
-    PlainJa,
-    English,
-}
+pub use crate::reasoning::StyleRegister;
 
 #[derive(Clone, Debug)]
 pub struct MicroSlot {
@@ -462,7 +457,7 @@ impl<'a> MinidoraExoskeleton<'a> {
             slot_trajs.push(s_sig.pixel_traj);
         }
 
-        let whitened_maxsim = compute_whitened_span_maxsim(&q_sig.pixel_traj, &slot_trajs);
+        let whitened_maxsim = compute_whitened_span_maxsim_fixed(&q_sig.pixel_traj, &slot_trajs);
         for (sl, &wms) in compiled.slots.iter_mut().zip(whitened_maxsim.iter()) {
             sl.traj_cos = (0.40 * sl.traj_cos + 0.60 * wms).clamp(0.0, 1.0);
         }
@@ -517,7 +512,7 @@ impl<'a> MinidoraExoskeleton<'a> {
         }
 
         let pre_texts: Vec<String> = compiled.slots.iter().map(|s| s.text.clone()).collect();
-        let pre_chains = discover_multihop_chains(query, &q_units, &pre_texts, compiled.style);
+        let pre_chains = discover_multihop_chains(query, &pre_texts, compiled.style);
         for ch in &pre_chains {
             let base_res = compiled.slots[ch.hop1_idx].resonance;
             if let Some(mid) = ch.mid_idx {
@@ -533,7 +528,6 @@ impl<'a> MinidoraExoskeleton<'a> {
         let has_symbolic = is_symbolic_calc_query(query)
             && !synthesize_symbolic_candidates(
                 query,
-                &extract_topic_prefix(query),
                 &pre_texts,
                 compiled.style,
             )
@@ -610,7 +604,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 );
             }
         } else {
-            let chunk_size = (total_exec_agents + hw_threads - 1) / hw_threads;
+            let chunk_size = total_exec_agents.div_ceil(hw_threads);
             std::thread::scope(|s| {
                 for (chunk_idx, (st_chunk, x_chunk)) in agent_states
                     .chunks_mut(chunk_size)
@@ -649,7 +643,7 @@ impl<'a> MinidoraExoskeleton<'a> {
 
         let mut cohort_x = Vec::with_capacity(active_k);
         let mut cohort_states = Vec::with_capacity(active_k);
-        for slot_idx in 0..active_k {
+        for (slot_idx, slot_meta) in compiled.slots.iter().enumerate().take(active_k) {
             let mut grp_x = Vec::new();
             let mut grp_st = Vec::new();
             for ag in 0..total_exec_agents {
@@ -666,7 +660,7 @@ impl<'a> MinidoraExoskeleton<'a> {
                 self.engine.rl_mixer,
             );
             if let Some(vl) = self.engine.vocab_layer {
-                vl.inject_matched_gla_bindings(model, &compiled.slots[slot_idx].text, &mut fst, 1.0);
+                vl.inject_matched_gla_bindings(model, &slot_meta.text, &mut fst, 1.0);
             }
             cohort_x.push(fx);
             cohort_states.push(fst);
@@ -826,7 +820,8 @@ impl<'a> MinidoraExoskeleton<'a> {
         let mut best_engram = candidates[0].from_engram;
 
         let mut prev_pixels: Vec<[u8; 3]> = Vec::new();
-        let mut prev_ckpts: Vec<(AgentState, [f32; E], AgentState, [f32; E], f32, usize)> =
+        type LatticeCkpt = (AgentState, [f32; E], AgentState, [f32; E], f32, usize);
+        let mut prev_ckpts: Vec<LatticeCkpt> =
             Vec::new();
 
         for cand in &candidates {
@@ -840,9 +835,7 @@ impl<'a> MinidoraExoskeleton<'a> {
             full_bytes.extend_from_slice(eval_surface.as_bytes());
             let valid_len = full_bytes.len();
             let pad = (3 - (valid_len % 3)) % 3;
-            for _ in 0..pad {
-                full_bytes.push(b'\n');
-            }
+            full_bytes.resize(valid_len + pad, b'\n');
 
             let cur_pixels: Vec<[u8; 3]> = full_bytes
                 .chunks_exact(3)
@@ -1158,8 +1151,7 @@ fn build_candidate_lattice(
         .filter(|s| s.role != SlotRole::Intention)
         .map(|s| s.text.clone())
         .collect();
-    let q_units_lat = extract_content_units(query);
-    let mh_chains = discover_multihop_chains(query, &q_units_lat, &all_slot_texts, style);
+    let mh_chains = discover_multihop_chains(query, &all_slot_texts, style);
 
     for fact in &top_facts {
         let anchors = extract_must_anchors(&fact.text, query);
@@ -1259,7 +1251,7 @@ fn build_candidate_lattice(
             all_slot_texts.clone()
         };
         for (sym_txt, sym_anchors) in
-            synthesize_symbolic_candidates(query, topic_pfx, &relevant_texts, style)
+            synthesize_symbolic_candidates(query, &relevant_texts, style)
         {
             push_cand(sym_txt, sym_anchors, top_res, 1.15);
         }
@@ -1279,7 +1271,7 @@ fn build_candidate_lattice(
 
     // Zero-training Submodular Coordinated Multi-Clause Synthesis (`AとB` / `A and B`)
     if let Some((i1, i2, coord_txt)) =
-        synthesize_coordinated_multiclause(query, &q_units_lat, &all_slot_texts, style)
+        synthesize_coordinated_multiclause(query, &all_slot_texts, style)
     {
         let mut coord_anchors = extract_must_anchors(&all_slot_texts[i1], query);
         for a in extract_must_anchors(&all_slot_texts[i2], query) {
@@ -1896,10 +1888,7 @@ fn anchor_matches_candidate(anchor: &str, candidate: &str, cand_low: &str) -> bo
             return true;
         }
     }
-    if anchor == "ない" && (candidate.contains("ません") || candidate.contains("ありません")) {
-        return true;
-    }
-    false
+    anchor == "ない" && (candidate.contains("ません") || candidate.contains("ありません"))
 }
 
 fn anchor_coverage_ratio(anchors: &[String], candidate: &str) -> f32 {

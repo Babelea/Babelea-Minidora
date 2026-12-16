@@ -1,20 +1,11 @@
-//! Built-in **Neveremem** structural memory engine (`DEFAULT_BUDGET_TOKENS = 100`).
-//!
-//! Implements the deterministic Neveremem specification:
-//! - `<memory-repo>/entries/<id>.md` with YAML frontmatter (`id`, `type`: `fact|episode|intention`,
-//!   `subject`, `updated`, `event_date`, `salience`: `1..=5`, `status`: `active|done|dropped`,
-//!   `related`, `parent`, `keywords`, `for`, `depth`: `surface|settled|core`, `pin`, `ttl_days`, `locked`).
-//! - Frontmatter, headings, and meta-labels are **100% stripped** on injection; bodies enter as
-//!   unlabeled first-person ground knowledge.
-//! - 3-layer strict 100-token budget packing:
-//!   1. `core` layer: up to 10 `depth: core` entries fused into a single seamless prose block.
-//!   2. `relevant` layer: BM25 + related-graph expansion (`surface` prioritized over `settled`),
-//!      with digit- and negation-preserving deduplication.
-//!   3. `always` layer: `pin: true` (max 5) and active `intention`s (max 5).
-//! - Deterministic `decay` (30d episode/depth sinking, 90d fact decay, TTL & `done`/`dropped` archiving)
-//!   and `index` (`INDEX.md` <= 2,000 tokens + `index.json`) generation.
+//! Built-in **Neveremem** 3-layer deterministic structural memory engine & zero-LLM write-time distiller.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::normalize::{canonical_iso_date, parse_iso_day, resolve_relative_date_additive};
+use crate::text_norm::{
+    bm25_term_score, content_stems, is_kanji, is_katakana, is_near_duplicate, DedupSignature,
+};
+use crate::tokenizer::Tokenizer;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -52,25 +43,25 @@ impl EntryType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Depth {
-    Surface = 0,
-    Settled = 1,
-    Core = 2,
+    Core = 0,
+    Surface = 1,
+    Settled = 2,
 }
 
 impl Depth {
     pub fn parse(s: &str) -> Self {
         match s.trim() {
-            "settled" => Self::Settled,
             "core" => Self::Core,
+            "settled" => Self::Settled,
             _ => Self::Surface,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Core => "core",
             Self::Surface => "surface",
             Self::Settled => "settled",
-            Self::Core => "core",
         }
     }
 }
@@ -89,7 +80,7 @@ pub struct MemoryEntry {
     pub related: Vec<String>,
     pub parent: String,
     pub keywords: Vec<String>,
-    pub audience: String, // `for`
+    pub audience: String,
     pub depth: Depth,
     pub pin: bool,
     pub ttl_days: Option<i64>,
@@ -99,23 +90,17 @@ pub struct MemoryEntry {
 
 #[derive(Clone, Debug)]
 pub struct InjectionPack {
-    /// Seamless fused `core` prose (empty if no `core` entries exist).
     pub core_fused: String,
-    /// Ordered unlabeled atomic sentences/bodies selected within the strict token budget.
     pub items: Vec<String>,
     pub typed_items: Vec<(String, EntryType)>,
-    /// True for each `items[i]` originating from a `Depth::Settled` (historical/superseded) entry.
     pub settled_flags: Vec<bool>,
-    /// Total estimated `o200k_base`-aligned tokens across `core_fused` + `items` (never exceeds `budget`).
     pub used_tokens: usize,
-    /// Entry IDs that contributed to this injection.
     pub selected_ids: Vec<String>,
 }
 
 impl InjectionPack {
-    /// Renders the flat unlabeled ground-knowledge block (Neveremem `SPEC.md` single-reader view).
     pub fn to_unlabeled_prose(&self) -> String {
-        let mut parts = Vec::new();
+        let mut parts = Vec::with_capacity(self.items.len() + 1);
         if !self.core_fused.is_empty() {
             parts.push(self.core_fused.as_str());
         }
@@ -125,9 +110,32 @@ impl InjectionPack {
         parts.join("\n")
     }
 
-    /// Distributes the <=100-token pack across up to `max_slots` (8) non-shared Swarm agent contexts.
-    /// Every slot receives `core_fused` (if present) as shared environmental premise plus its own
-    /// non-shared `fact` / `episode` / `intention` item—with **zero** meta-labels (`記憶:`, `根拠:`).
+    pub fn to_non_shared_slots(&self, max_slots: usize) -> Vec<String> {
+        let cap = max_slots.max(1);
+        if self.items.is_empty() {
+            return if self.core_fused.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.core_fused.clone()]
+            };
+        }
+        let mut buckets: Vec<Vec<&str>> = vec![Vec::new(); self.items.len().min(cap)];
+        for (i, item) in self.items.iter().enumerate() {
+            let b = i % buckets.len();
+            buckets[b].push(item.as_str());
+        }
+        buckets
+            .into_iter()
+            .map(|b| {
+                if self.core_fused.is_empty() {
+                    b.join("\n")
+                } else {
+                    format!("{}\n{}", self.core_fused, b.join("\n"))
+                }
+            })
+            .collect()
+    }
+    /// Distributes the <=100-token pack across up to `max_slots` non-shared Swarm agent contexts.
     pub fn to_non_shared_swarm_slots(&self, max_slots: usize) -> Vec<String> {
         let target = max_slots.max(1);
         if self.items.is_empty() {
@@ -152,6 +160,7 @@ impl InjectionPack {
         slots
     }
 
+    /// Splits the pack into `(core_fused, Vec<(slot_text, copy_eligible)>)` for grounded Swarm decoding.
     pub fn to_grounded_evidence_slots(&self, max_slots: usize) -> (String, Vec<(String, bool)>) {
         let target = max_slots.max(1);
         if self.typed_items.is_empty() {
@@ -177,8 +186,15 @@ impl InjectionPack {
     }
 }
 
-/// Conservative `o200k_base`-calibrated token estimator (zero external dependencies).
-/// Guarantees strict budget enforcement (`<= 100` tokens) across Japanese CJK and English text.
+pub fn parse_iso_days(s: &str) -> Option<i64> {
+    parse_iso_day(s)
+}
+
+pub fn days_to_iso(days: i64) -> String {
+    canonical_iso_date(days)
+}
+
+
 pub fn estimate_o200k_tokens(text: &str) -> usize {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -190,13 +206,11 @@ pub fn estimate_o200k_tokens(text: &str) -> usize {
 
     let flush_runs = |a: &mut usize, c: &mut usize, tok: &mut usize| {
         if *a > 0 {
-            // ~3.8 ASCII alnum chars per BPE subword, rounded up conservatively
-            *tok += (*a + 3) / 4;
+            *tok += (*a).div_ceil(4);
             *a = 0;
         }
         if *c > 0 {
-            // In o200k_base, Japanese averages ~0.85-1.15 tokens/char; count 1.1x rounded up
-            *tok += (*c * 11 + 9) / 10;
+            *tok += (*c * 11).div_ceil(10);
             *c = 0;
         }
     };
@@ -207,7 +221,7 @@ pub fn estimate_o200k_tokens(text: &str) -> usize {
                 flush_runs(&mut ascii_run, &mut cjk_kana_run, &mut tokens);
             }
             ascii_run += 1;
-        } else if is_cjk_or_kana(ch) {
+        } else if ('\u{3040}'..='\u{30ff}').contains(&ch) || is_kanji(ch) {
             if ascii_run > 0 {
                 flush_runs(&mut ascii_run, &mut cjk_kana_run, &mut tokens);
             }
@@ -223,19 +237,35 @@ pub fn estimate_o200k_tokens(text: &str) -> usize {
     tokens.max(1)
 }
 
-/// Parses a single Neveremem Markdown entry (`---\nfrontmatter\n---\nbody`).
+fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let first_end = raw.find('\n').map(|nl| nl + 1)?;
+    let first_line = raw[..first_end]
+        .trim_end_matches('\n')
+        .trim_end_matches('\r')
+        .trim_end();
+    if first_line != "---" {
+        return None;
+    }
+    let fm_start = first_end;
+    let mut offset = fm_start;
+    while offset < raw.len() {
+        let rem = &raw[offset..];
+        let (line, line_end) = match rem.find('\n') {
+            Some(nl) => (&rem[..nl], offset + nl + 1),
+            None => (rem, raw.len()),
+        };
+        if line.trim_end_matches('\r').trim_end() == "---" {
+            return Some((&raw[fm_start..offset], &raw[line_end..]));
+        }
+        offset = line_end;
+    }
+    None
+}
+
 pub fn parse_entry_markdown(raw: &str, path: &Path) -> Result<MemoryEntry, String> {
-    let normalized = raw.replace("\r\n", "\n");
-    let rest = normalized
-        .strip_prefix("---\n")
-        .ok_or_else(|| format!("missing frontmatter opening '---' in {}", path.display()))?;
-    let end_idx = rest
-        .find("\n---\n")
-        .or_else(|| rest.find("\n---"))
-        .ok_or_else(|| format!("missing frontmatter closing '---' in {}", path.display()))?;
-    let fm_text = &rest[..end_idx];
-    let after_fm = &rest[end_idx + 4..];
-    let body_raw = after_fm.strip_prefix('\n').unwrap_or(after_fm);
+    let (fm_text, body_raw) = split_frontmatter(raw)
+        .ok_or_else(|| format!("missing valid frontmatter delimiters in {}", path.display()))?;
 
     let mut kv: HashMap<String, String> = HashMap::new();
     for line in fm_text.lines() {
@@ -310,32 +340,149 @@ pub fn parse_entry_markdown(raw: &str, path: &Path) -> Result<MemoryEntry, Strin
     })
 }
 
-/// Serializes a `MemoryEntry` back to canonical Neveremem Markdown.
-pub fn serialize_entry_markdown(e: &MemoryEntry) -> String {
+const NEVEREMEM_FRONTMATTER_KEYS: &[&str] = &[
+    "id",
+    "type",
+    "subject",
+    "updated",
+    "event_date",
+    "decayed",
+    "salience",
+    "status",
+    "related",
+    "parent",
+    "keywords",
+    "for",
+    "depth",
+    "pin",
+    "ttl_days",
+    "locked",
+];
+
+/// Returns `true` iff `repo_dir` has an initialized `entries/` subdirectory (or is itself named `entries`).
+pub fn is_initialized_memory_repo(repo_dir: &Path) -> bool {
+    repo_dir.join("entries").is_dir()
+        || (repo_dir.is_dir() && repo_dir.file_name().and_then(|s| s.to_str()) == Some("entries"))
+}
+
+/// Returns `true` iff `raw` carries an explicit Neveremem frontmatter block (`id` + valid `type`
+/// in `{"fact", "episode", "intention"}` and zero unrecognized frontmatter keys), ensuring general
+/// Obsidian / Hugo / Jekyll Markdown notes are never mistaken for mutable Neveremem entries.
+pub fn is_neveremem_entry_markdown(raw: &str) -> bool {
+    let Some((fm_text, _)) = split_frontmatter(raw) else {
+        return false;
+    };
+    let mut has_id = false;
+    let mut has_valid_type = false;
+    for line in fm_text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = l.split_once(':') else {
+            return false;
+        };
+        let key = k.trim();
+        if !NEVEREMEM_FRONTMATTER_KEYS.contains(&key) {
+            return false;
+        }
+        let val = unquote(v.trim());
+        match key {
+            "id" if !val.is_empty() => has_id = true,
+            "type" if matches!(val.as_str(), "fact" | "episode" | "intention") => {
+                has_valid_type = true;
+            }
+            _ => {}
+        }
+    }
+    has_id && has_valid_type
+}
+
+fn extract_raw_markdown_body(raw: &str) -> Option<&str> {
+    split_frontmatter(raw).map(|(_, body)| body)
+}
+
+fn sanitize_frontmatter_scalar(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') || (ch as u32) < 0x20 {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim().to_string()
+}
+
+fn write_neveremem_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink {}",
+                path.display()
+            ));
+        }
+    }
+    crate::bpack::write_atomic_bytes(path, content.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn serialize_entry_frontmatter(e: &MemoryEntry) -> String {
     let mut out = String::from("---\n");
-    out.push_str(&format!("id: {}\n", e.id));
+    out.push_str(&format!("id: {}\n", sanitize_frontmatter_scalar(&e.id)));
     out.push_str(&format!("type: {}\n", e.etype.as_str()));
-    out.push_str(&format!("subject: {}\n", e.subject));
-    if !e.updated.is_empty() {
-        out.push_str(&format!("updated: {}\n", e.updated));
+    let subj = sanitize_frontmatter_scalar(&e.subject);
+    out.push_str(&format!(
+        "subject: {}\n",
+        if subj.is_empty() { "self" } else { &subj }
+    ));
+    let updated = sanitize_frontmatter_scalar(&e.updated);
+    if !updated.is_empty() {
+        out.push_str(&format!("updated: {updated}\n"));
     }
-    if !e.event_date.is_empty() {
-        out.push_str(&format!("event_date: {}\n", e.event_date));
+    let event_date = sanitize_frontmatter_scalar(&e.event_date);
+    if !event_date.is_empty() {
+        out.push_str(&format!("event_date: {event_date}\n"));
     }
-    if !e.decayed.is_empty() {
-        out.push_str(&format!("decayed: {}\n", e.decayed));
+    let decayed = sanitize_frontmatter_scalar(&e.decayed);
+    if !decayed.is_empty() {
+        out.push_str(&format!("decayed: {decayed}\n"));
     }
     out.push_str(&format!("salience: {}\n", e.salience));
-    out.push_str(&format!("status: {}\n", e.status));
-    out.push_str(&format!("related: [{}]\n", e.related.join(", ")));
-    if !e.parent.is_empty() {
-        out.push_str(&format!("parent: {}\n", e.parent));
+    let status = sanitize_frontmatter_scalar(&e.status);
+    out.push_str(&format!(
+        "status: {}\n",
+        if status.is_empty() { "active" } else { &status }
+    ));
+    let rels: Vec<String> = e
+        .related
+        .iter()
+        .map(|r| sanitize_frontmatter_scalar(r).replace([',', '[', ']'], " "))
+        .filter(|r| !r.is_empty())
+        .collect();
+    out.push_str(&format!("related: [{}]\n", rels.join(", ")));
+    let parent = sanitize_frontmatter_scalar(&e.parent);
+    if !parent.is_empty() {
+        out.push_str(&format!("parent: {parent}\n"));
     }
     if !e.keywords.is_empty() {
-        out.push_str(&format!("keywords: [{}]\n", e.keywords.join(", ")));
+        let kws: Vec<String> = e
+            .keywords
+            .iter()
+            .map(|k| sanitize_frontmatter_scalar(k).replace([',', '[', ']'], " "))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if !kws.is_empty() {
+            out.push_str(&format!("keywords: [{}]\n", kws.join(", ")));
+        }
     }
-    if !e.audience.is_empty() {
-        out.push_str(&format!("for: {}\n", e.audience));
+    let audience = sanitize_frontmatter_scalar(&e.audience);
+    if !audience.is_empty() {
+        out.push_str(&format!("for: {audience}\n"));
     }
     if e.depth != Depth::Surface {
         out.push_str(&format!("depth: {}\n", e.depth.as_str()));
@@ -350,22 +497,48 @@ pub fn serialize_entry_markdown(e: &MemoryEntry) -> String {
         out.push_str("locked: true\n");
     }
     out.push_str("---\n\n");
+    out
+}
+
+pub fn serialize_entry_markdown(e: &MemoryEntry) -> String {
+    let mut out = serialize_entry_frontmatter(e);
     out.push_str(e.body.trim());
     out.push('\n');
     out
 }
 
-/// Loads all active entries from `<repo_dir>/entries/*.md` (ignoring `archive/`).
+fn serialize_entry_preserving_disk_body(e: &MemoryEntry) -> String {
+    if let Ok(existing_raw) = fs::read_to_string(&e.path) {
+        if let Some(raw_body) = extract_raw_markdown_body(&existing_raw) {
+            let trimmed = raw_body.trim();
+            if !trimmed.is_empty() {
+                let mut out = serialize_entry_frontmatter(e);
+                out.push_str(trimmed);
+                out.push('\n');
+                return out;
+            }
+        }
+    }
+    serialize_entry_markdown(e)
+}
+
 pub fn load_memory_repo(repo_dir: &Path) -> Result<Vec<MemoryEntry>, String> {
     let entries_dir = if repo_dir.join("entries").is_dir() {
         repo_dir.join("entries")
-    } else {
+    } else if repo_dir.is_dir() {
         repo_dir.to_path_buf()
+    } else {
+        return Ok(Vec::new());
     };
     let rd = fs::read_dir(&entries_dir)
         .map_err(|e| format!("cannot read entries dir {}: {e}", entries_dir.display()))?;
     let mut paths: Vec<PathBuf> = rd
         .filter_map(|r| r.ok().map(|e| e.path()))
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false)
+        })
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
         .filter(|p| p.file_name().and_then(|s| s.to_str()) != Some("INDEX.md"))
         .collect();
@@ -375,14 +548,26 @@ pub fn load_memory_repo(repo_dir: &Path) -> Result<Vec<MemoryEntry>, String> {
     for p in paths {
         let raw =
             fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-        if raw.starts_with("---\n") || raw.starts_with("---\r\n") {
+        if is_neveremem_entry_markdown(&raw) {
             entries.push(parse_entry_markdown(&raw, &p)?);
         }
     }
     Ok(entries)
 }
 
-/// Performs Neveremem 3-layer deterministic retrieval and strict budget packing (`default = 100` tokens).
+pub fn inject_within_budget_with_tokenizer<T: Tokenizer>(
+    tokenizer: &T,
+    entries: &[MemoryEntry],
+    query: &str,
+    budget_tokens: usize,
+    today_iso: Option<&str>,
+    audience_filter: Option<&str>,
+) -> InjectionPack {
+    inject_within_budget_impl(entries, query, budget_tokens, today_iso, audience_filter, |s| {
+        tokenizer.encode_text(s).len().max(1)
+    })
+}
+
 pub fn inject_within_budget(
     entries: &[MemoryEntry],
     query: &str,
@@ -390,10 +575,37 @@ pub fn inject_within_budget(
     today_iso: Option<&str>,
     audience_filter: Option<&str>,
 ) -> InjectionPack {
-    let budget = budget_tokens.max(1);
-    let today_days = today_iso.and_then(parse_iso_days);
+    inject_within_budget_impl(
+        entries,
+        query,
+        budget_tokens,
+        today_iso,
+        audience_filter,
+        estimate_o200k_tokens,
+    )
+}
 
-    // Filter eligible active entries (exclude done/dropped, expired TTL, wrong `for` audience)
+fn inject_within_budget_impl<F: Fn(&str) -> usize>(
+    entries: &[MemoryEntry],
+    query: &str,
+    budget_tokens: usize,
+    today_iso: Option<&str>,
+    audience_filter: Option<&str>,
+    count_tokens: F,
+) -> InjectionPack {
+    if budget_tokens == 0 {
+        return InjectionPack {
+            core_fused: String::new(),
+            items: Vec::new(),
+            typed_items: Vec::new(),
+            settled_flags: Vec::new(),
+            used_tokens: 0,
+            selected_ids: Vec::new(),
+        };
+    }
+    let budget = budget_tokens;
+    let today_days = today_iso.and_then(parse_iso_day);
+
     let active: Vec<&MemoryEntry> = entries
         .iter()
         .filter(|e| e.status == "active" && !e.body.is_empty())
@@ -406,7 +618,7 @@ pub fn inject_within_budget(
         })
         .filter(|e| {
             if let (Some(ttl), Some(now_d), Some(upd_d)) =
-                (e.ttl_days, today_days, parse_iso_days(&e.updated))
+                (e.ttl_days, today_days, parse_iso_day(&e.updated))
             {
                 now_d - upd_d <= ttl
             } else {
@@ -419,7 +631,6 @@ pub fn inject_within_budget(
     let mut selected_ids = Vec::new();
     let mut dedup_pool: Vec<DedupSignature> = Vec::new();
 
-    // 1. Layer 1 (`core`): Fuse up to MAX_CORE `depth == Core` entries (salience desc) into one seamless block
     let mut core_entries: Vec<&MemoryEntry> = active
         .iter()
         .copied()
@@ -431,7 +642,7 @@ pub fn inject_within_budget(
     let mut core_sentences = Vec::new();
     for ce in core_entries {
         for sent in split_clean_sentences(&ce.body) {
-            let cost = estimate_o200k_tokens(&sent);
+            let cost = count_tokens(&sent);
             if used_tokens + cost <= budget {
                 let sig = DedupSignature::from_text(&sent);
                 if !is_near_duplicate(&sig, &dedup_pool) {
@@ -445,9 +656,20 @@ pub fn inject_within_budget(
             }
         }
     }
-    let core_fused = core_sentences.join("");
+    let mut core_fused = String::new();
+    for s in &core_sentences {
+        if !core_fused.is_empty() {
+            let prev_cjk = core_fused
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, '。' | '！' | '？') || ('\u{3040}'..='\u{30ff}').contains(&c) || is_kanji(c));
+            if !prev_cjk {
+                core_fused.push(' ');
+            }
+        }
+        core_fused.push_str(s);
+    }
 
-    // 2. Score non-core entries with BM25 + keyword OR-boost + related-graph 1-hop propagation
     let non_core: Vec<&MemoryEntry> = active
         .iter()
         .copied()
@@ -455,9 +677,6 @@ pub fn inject_within_budget(
         .collect();
     let bm25_map = score_entries_bm25(&non_core, query);
 
-    // 3. Collect candidates in Neveremem priority tiers:
-    //    - Relevant entries (`surface` prioritized ahead of `settled` when competing for budget, max 10)
-    //    - Always-on `pin: true` (max 5) and active `intention` (max 5)
     let mut pinned: Vec<&MemoryEntry> = non_core.iter().copied().filter(|e| e.pin).collect();
     pinned.sort_by(|a, b| b.salience.cmp(&a.salience).then_with(|| a.id.cmp(&b.id)));
     pinned.truncate(MAX_PINNED);
@@ -483,7 +702,6 @@ pub fn inject_within_budget(
         .filter_map(|e| {
             let s = bm25_map.get(&e.id).copied().unwrap_or(0.0);
             if s > 0.0 {
-                // `surface` outranks `settled` at tight 100-token cap
                 let depth_mult = if e.depth == Depth::Surface {
                     1.20
                 } else {
@@ -503,8 +721,6 @@ pub fn inject_within_budget(
     });
     relevant.truncate(MAX_RELATED);
 
-    // Order candidates: top query-matched relevant entries first so query recall hits 100-tok target,
-    // interleaved with pinned & high-salience active intentions.
     let mut ordered_candidates: Vec<&MemoryEntry> = Vec::new();
     for p in &pinned {
         ordered_candidates.push(p);
@@ -520,7 +736,7 @@ pub fn inject_within_budget(
         }
     }
 
-    let q_terms = tokenize_search(query);
+    let q_terms = content_stems(query);
     let mut items = Vec::new();
     let mut typed_items = Vec::new();
     let mut settled_flags = Vec::new();
@@ -529,17 +745,16 @@ pub fn inject_within_budget(
         if used_tokens >= budget {
             break;
         }
-        // Rank individual sentences inside the entry by query overlap so 100-token budget packs focused facts
         let mut sents = split_clean_sentences(&cand.body);
         if sents.len() > 1 && !q_terms.is_empty() {
             sents.sort_by(|a, b| {
-                let oa = sentence_overlap_score(a, &q_terms);
-                let ob = sentence_overlap_score(b, &q_terms);
+                let oa = sentence_overlap_score(a, query, &q_terms);
+                let ob = sentence_overlap_score(b, query, &q_terms);
                 ob.total_cmp(&oa)
             });
         }
         for sent in sents {
-            let cost = estimate_o200k_tokens(&sent);
+            let cost = count_tokens(&sent);
             if used_tokens + cost > budget {
                 continue;
             }
@@ -568,16 +783,43 @@ pub fn inject_within_budget(
     }
 }
 
-/// Distills an arbitrary raw text / Babelea pack string into strict `<= budget_tokens` (default 100)
-/// Neveremem-compliant unlabeled sentences (stripping `[CURRENT]`, `[PAST]`, frontmatter, headings)
-/// with digit- and negation-safe deduplication.
+pub fn compress_pack_to_budget_with_tokenizer<T: Tokenizer>(
+    tokenizer: &T,
+    raw_pack: &str,
+    query: &str,
+    budget_tokens: usize,
+) -> InjectionPack {
+    compress_raw_pack_impl(raw_pack, query, budget_tokens, |s| {
+        tokenizer.encode_text(s).len().max(1)
+    })
+}
+
 pub fn compress_raw_pack_to_budget(
     raw_pack: &str,
     query: &str,
     budget_tokens: usize,
 ) -> InjectionPack {
-    let budget = budget_tokens.max(1);
-    let q_terms = tokenize_search(query);
+    compress_raw_pack_impl(raw_pack, query, budget_tokens, estimate_o200k_tokens)
+}
+
+fn compress_raw_pack_impl<F: Fn(&str) -> usize>(
+    raw_pack: &str,
+    query: &str,
+    budget_tokens: usize,
+    count_tokens: F,
+) -> InjectionPack {
+    if budget_tokens == 0 {
+        return InjectionPack {
+            core_fused: String::new(),
+            items: Vec::new(),
+            typed_items: Vec::new(),
+            settled_flags: Vec::new(),
+            used_tokens: 0,
+            selected_ids: Vec::new(),
+        };
+    }
+    let budget = budget_tokens;
+    let q_terms = content_stems(query);
 
     let mut candidates: Vec<(f64, usize, String)> = Vec::new();
     let normalized_pack = raw_pack.replace("<|endoftext|>", "\n");
@@ -597,8 +839,8 @@ pub fn compress_raw_pack_to_budget(
         }
         let is_current = chunk.contains("[CURRENT]");
         for sent in split_clean_sentences(s) {
-            let base =
-                sentence_overlap_score(&sent, &q_terms) + if is_current { 0.35 } else { 0.0 };
+            let base = sentence_overlap_score(&sent, query, &q_terms)
+                + if is_current { 0.35 } else { 0.0 };
             candidates.push((base, ord, sent));
         }
     }
@@ -611,7 +853,7 @@ pub fn compress_raw_pack_to_budget(
     let mut dedup_pool = Vec::new();
 
     for (_, _, sent) in candidates {
-        let cost = estimate_o200k_tokens(&sent);
+        let cost = count_tokens(&sent);
         if used_tokens + cost > budget {
             continue;
         }
@@ -636,16 +878,19 @@ pub fn compress_raw_pack_to_budget(
     }
 }
 
-/// Deterministic decay & archiving (`SPEC.md`: episode 30d -1 -> archive at 0; fact 90d -1 floor 1;
-/// fact/episode 30d surface -> settled; `done`/`dropped` & expired `ttl_days` -> `archive/`).
 pub fn apply_deterministic_decay(
     repo_dir: &Path,
     today_iso: &str,
 ) -> Result<(usize, usize), String> {
-    let now_days = parse_iso_days(today_iso)
+    let now_days = parse_iso_day(today_iso)
         .ok_or_else(|| format!("invalid ISO date '{today_iso}' (expected YYYY-MM-DD)"))?;
-    let archive_dir = repo_dir.join("archive");
-    let entries = load_memory_repo(repo_dir)?;
+    if !is_initialized_memory_repo(repo_dir) {
+        return Ok((0, 0));
+    }
+    let root_dir = repo_root_dir(repo_dir);
+    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let archive_dir = root_dir.join("archive");
+    let entries = load_memory_repo(root_dir)?;
 
     let mut updated_count = 0usize;
     let mut archived_count = 0usize;
@@ -659,10 +904,11 @@ pub fn apply_deterministic_decay(
         } else {
             &e.updated
         };
-        let elapsed_since_upd = parse_iso_days(&e.updated)
+        let elapsed_since_upd = parse_iso_day(&e.updated)
             .map(|d| now_days - d)
             .unwrap_or(0);
-        let elapsed_since_dec = parse_iso_days(ref_date).map(|d| now_days - d).unwrap_or(0);
+        let ref_day_opt = parse_iso_day(ref_date);
+        let elapsed_since_dec = ref_day_opt.map(|d| now_days - d).unwrap_or(0);
 
         let mut should_archive = false;
         if e.etype == EntryType::Intention && matches!(e.status.as_str(), "done" | "dropped") {
@@ -687,7 +933,10 @@ pub fn apply_deterministic_decay(
                 EntryType::Episode if elapsed_since_dec >= 30 => {
                     let steps = (elapsed_since_dec / 30) as i32;
                     e.salience = (e.salience - steps).max(0);
-                    e.decayed = today_iso.to_string();
+                    let next_dec_day = ref_day_opt
+                        .map(|d| d + (steps as i64) * 30)
+                        .unwrap_or(now_days);
+                    e.decayed = canonical_iso_date(next_dec_day);
                     changed = true;
                     if e.salience == 0 {
                         should_archive = true;
@@ -696,7 +945,10 @@ pub fn apply_deterministic_decay(
                 EntryType::Fact if elapsed_since_dec >= 90 => {
                     let steps = (elapsed_since_dec / 90) as i32;
                     e.salience = (e.salience - steps).max(1);
-                    e.decayed = today_iso.to_string();
+                    let next_dec_day = ref_day_opt
+                        .map(|d| d + (steps as i64) * 90)
+                        .unwrap_or(now_days);
+                    e.decayed = canonical_iso_date(next_dec_day);
                     changed = true;
                 }
                 _ => {}
@@ -709,12 +961,18 @@ pub fn apply_deterministic_decay(
                 .path
                 .file_name()
                 .ok_or_else(|| "invalid entry filename".to_string())?;
-            let dst = archive_dir.join(fname);
-            fs::write(&dst, serialize_entry_markdown(&e)).map_err(|err| err.to_string())?;
+            let stem = Path::new(fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("entry");
+            let ext = Path::new(fname).extension().and_then(|s| s.to_str());
+            let rendered = serialize_entry_preserving_disk_body(&e);
+            write_archive_entry_exclusive(&archive_dir, fname, stem, ext, &rendered)?;
             fs::remove_file(&e.path).map_err(|err| err.to_string())?;
             archived_count += 1;
         } else if changed {
-            fs::write(&e.path, serialize_entry_markdown(&e)).map_err(|err| err.to_string())?;
+            let rendered = serialize_entry_preserving_disk_body(&e);
+            write_neveremem_atomic(&e.path, &rendered)?;
             updated_count += 1;
         }
     }
@@ -722,9 +980,297 @@ pub fn apply_deterministic_decay(
     Ok((updated_count, archived_count))
 }
 
-/// Builds `INDEX.md` (<= 2,000 tokens, salience-sorted, title + type + subject only) and `index.json`.
+struct NeverememLockGuard {
+    #[cfg(unix)]
+    _file: fs::File,
+    #[cfg(not(unix))]
+    lock_path: PathBuf,
+}
+
+impl NeverememLockGuard {
+    fn acquire(root_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(root_dir)
+            .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
+        let lock_path = root_dir.join(".neveremem.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const LOCK_EX: i32 = 2;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+            loop {
+                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(format!("failed to lock {}: {err}", lock_path.display()));
+                }
+            }
+            Ok(Self { _file: f })
+        }
+        #[cfg(not(unix))]
+        {
+            for _ in 0..200 {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(_) => return Ok(Self { lock_path }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(format!("failed to lock {}: {e}", lock_path.display())),
+                }
+            }
+            Err(format!("timed out waiting for lock {}", lock_path.display()))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for NeverememLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn write_archive_entry_exclusive(
+    archive_dir: &Path,
+    fname: &std::ffi::OsStr,
+    stem: &str,
+    ext: Option<&str>,
+    content: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let mut suffix = 1usize;
+    loop {
+        let dst = if suffix == 1 {
+            archive_dir.join(fname)
+        } else {
+            let cand_name = match ext {
+                Some(ex) if !ex.is_empty() => format!("{stem}-{suffix}.{ex}"),
+                _ => format!("{stem}-{suffix}"),
+            };
+            archive_dir.join(cand_name)
+        };
+        match fs::OpenOptions::new().write(true).create_new(true).open(&dst) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&dst);
+                    return Err(format!("failed to write archive {}: {e}", dst.display()));
+                }
+                return Ok(dst);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+            }
+            Err(e) => {
+                return Err(format!("failed to create archive {}: {e}", dst.display()));
+            }
+        }
+    }
+}
+
+fn repo_root_dir(repo_dir: &Path) -> &Path {
+    if repo_dir.file_name().and_then(|s| s.to_str()) == Some("entries") {
+        repo_dir.parent().unwrap_or(repo_dir)
+    } else {
+        repo_dir
+    }
+}
+
+fn is_babelea_owned_index_md(raw: &str) -> bool {
+    let norm = raw.replace("\r\n", "\n");
+    let Some(rest) = norm.strip_prefix("# INDEX\n") else {
+        return false;
+    };
+    for line in rest.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !(t.starts_with("- `") && t.contains(") — ")) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_babelea_owned_index_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return true;
+    }
+    for line in inner.lines() {
+        let row = line.trim().trim_end_matches(',');
+        if row.is_empty() {
+            continue;
+        }
+        let valid = row.starts_with("{\"id\":\"")
+            && row.contains("\",\"type\":\"")
+            && row.contains("\",\"subject\":\"")
+            && row.contains("\",\"salience\":")
+            && row.contains(",\"depth\":\"")
+            && row.contains("\",\"status\":\"")
+            && row.contains("\",\"pin\":")
+            && row.ends_with('}');
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_index_destinations_safe(root_dir: &Path) -> Result<(), String> {
+    if !root_dir.is_dir() {
+        return Ok(());
+    }
+    let rd = fs::read_dir(root_dir)
+        .map_err(|e| format!("cannot inspect repo dir {}: {e}", root_dir.display()))?;
+    for item in rd.flatten() {
+        let fname_os = item.file_name();
+        let fname = fname_os.to_string_lossy();
+        let p = item.path();
+        if fname.eq_ignore_ascii_case("index.md") {
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+            if fname != "INDEX.md" || meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-Babelea index file {}",
+                    p.display()
+                ));
+            }
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            if !is_babelea_owned_index_md(&raw) {
+                return Err(format!(
+                    "refusing to overwrite non-Babelea INDEX.md at {}",
+                    p.display()
+                ));
+            }
+        } else if fname.eq_ignore_ascii_case("index.json") {
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
+            if fname != "index.json" || meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-Babelea index file {}",
+                    p.display()
+                ));
+            }
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            if !is_babelea_owned_index_json(&raw) {
+                return Err(format!(
+                    "refusing to overwrite non-Babelea index.json at {}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dir_contains_neveremem_entry(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for item in rd.flatten() {
+        let p = item.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|s| s.to_str()) == Some("md") {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if is_neveremem_entry_markdown(&raw) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_babelea_owned_index_pair(root_dir: &Path) -> bool {
+    if ensure_index_destinations_safe(root_dir).is_err() {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(root_dir) else {
+        return false;
+    };
+    let mut saw_md = false;
+    let mut saw_json = false;
+    for item in rd.flatten() {
+        let fname = item.file_name();
+        let s = fname.to_string_lossy();
+        let p = item.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if s == "INDEX.md" {
+            saw_md = true;
+        } else if s == "index.json" {
+            saw_json = true;
+        }
+    }
+    saw_md || saw_json
+}
+
+/// Safely refresh `INDEX.md` and `index.json` after `apply_deterministic_decay`:
+/// skips unrelated directories that merely happen to contain an empty `entries/` folder
+/// (leaving any foreign `INDEX.md`, `index.md`, or `index.json` untouched), while still
+/// refreshing genuine Babelea stores—including when the last active entry was just archived.
+pub fn refresh_repository_index_after_decay(
+    repo_dir: &Path,
+    updated_count: usize,
+    archived_count: usize,
+) -> Result<usize, String> {
+    if !is_initialized_memory_repo(repo_dir) {
+        return Ok(0);
+    }
+    let root = repo_root_dir(repo_dir);
+    let entries_dir = if root.join("entries").is_dir() {
+        root.join("entries")
+    } else {
+        repo_dir.to_path_buf()
+    };
+    let has_store_evidence = updated_count > 0
+        || archived_count > 0
+        || dir_contains_neveremem_entry(&entries_dir)
+        || dir_contains_neveremem_entry(&root.join("archive"))
+        || has_babelea_owned_index_pair(root);
+    if !has_store_evidence {
+        return Ok(0);
+    }
+    ensure_index_destinations_safe(root)?;
+    build_repository_index(root)
+}
+
 pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
-    let mut entries = load_memory_repo(repo_dir)?;
+    let root_dir = repo_root_dir(repo_dir);
+    ensure_index_destinations_safe(root_dir)?;
+    let mut entries = load_memory_repo(root_dir)?;
     entries.sort_by(|a, b| b.salience.cmp(&a.salience).then_with(|| a.id.cmp(&b.id)));
 
     let mut index_md = String::from("# INDEX\n\n");
@@ -734,12 +1280,14 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
 
     let mut json_rows = Vec::with_capacity(entries.len());
     for e in &entries {
-        let title = first_summary_line(&e.body);
+        let title = sanitize_frontmatter_scalar(&first_summary_line(&e.body));
+        let safe_id = sanitize_frontmatter_scalar(&e.id);
+        let safe_subject = sanitize_frontmatter_scalar(&e.subject);
         let line = format!(
             "- `{}` ({} / {}) — {}\n",
-            e.id,
+            safe_id,
             e.etype.as_str(),
-            e.subject,
+            safe_subject,
             title
         );
         let c = estimate_o200k_tokens(&line);
@@ -767,17 +1315,20 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
         ));
     }
 
-    fs::write(repo_dir.join("INDEX.md"), &index_md).map_err(|e| e.to_string())?;
+    write_neveremem_atomic(&root_dir.join("INDEX.md"), &index_md)?;
     let index_json = format!("[\n{}\n]\n", json_rows.join(",\n"));
-    fs::write(repo_dir.join("index.json"), index_json).map_err(|e| e.to_string())?;
+    write_neveremem_atomic(&root_dir.join("index.json"), &index_json)?;
 
     if !by_subject.is_empty() || !by_parent.is_empty() {
-        let sub_root = repo_dir.join("index");
+        let sub_root = root_dir.join("index");
         fs::create_dir_all(&sub_root).map_err(|e| e.to_string())?;
         for (subj, lines) in by_subject {
             let safe = sanitize_rel_path(&subj);
             let p = sub_root.join(format!("subject-{safe}.md"));
-            fs::write(p, lines.concat()).map_err(|e| e.to_string())?;
+            if let Some(parent_dir) = p.parent() {
+                fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
+            }
+            write_neveremem_atomic(&p, &lines.concat())?;
         }
         for (par, lines) in by_parent {
             let rel = sanitize_rel_path(&par);
@@ -785,546 +1336,12 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
             if let Some(parent_dir) = p.parent() {
                 fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
             }
-            fs::write(p, lines.concat()).map_err(|e| e.to_string())?;
+            write_neveremem_atomic(&p, &lines.concat())?;
         }
     }
 
     Ok(entries.len())
 }
-
-// ---------------------------------------------------------------------------
-// Internal deterministic retrieval, temporal grounding, and dedup helpers
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct DedupSignature {
-    stems: BTreeSet<String>,
-    digits: BTreeSet<String>,
-    negations: BTreeSet<String>,
-}
-
-impl DedupSignature {
-    fn from_text(s: &str) -> Self {
-        let mut stems: BTreeSet<String> = tokenize_search(s).into_iter().collect();
-        if stems.is_empty() {
-            // Keep text with no search terms, deduplicating only exact normalized matches.
-            stems.insert(s.trim().to_ascii_lowercase());
-        }
-        let mut digits = BTreeSet::new();
-        let mut cur_num = String::new();
-        for ch in s.chars() {
-            if ch.is_ascii_digit() {
-                cur_num.push(ch);
-            } else if !cur_num.is_empty() {
-                digits.insert(std::mem::take(&mut cur_num));
-            }
-        }
-        if !cur_num.is_empty() {
-            digits.insert(cur_num);
-        }
-
-        let lower = s.to_ascii_lowercase();
-        let mut negations = BTreeSet::new();
-        for pat in [
-            " not ",
-            " never ",
-            " no ",
-            "ない",
-            "ません",
-            "ず",
-            "未",
-            "非",
-            "不",
-        ] {
-            if lower.contains(pat) || s.contains(pat) {
-                negations.insert(pat.trim().to_string());
-            }
-        }
-        Self {
-            stems,
-            digits,
-            negations,
-        }
-    }
-}
-
-fn is_near_duplicate(cand: &DedupSignature, pool: &[DedupSignature]) -> bool {
-    for prev in pool {
-        // Digit conflict guard (`4 dollars` vs `8 dollars` must NEVER collapse)
-        if !cand.digits.is_empty() && !prev.digits.is_empty() && cand.digits != prev.digits {
-            continue;
-        }
-        // Negation conflict guard (`did enjoy` vs `did not enjoy` / `好き` vs `好きではない`)
-        if cand.negations != prev.negations {
-            continue;
-        }
-        let inter = cand.stems.intersection(&prev.stems).count();
-        let denom = cand.stems.len().min(prev.stems.len()).max(1);
-        if (inter as f64) / (denom as f64) >= 0.88 {
-            return true;
-        }
-    }
-    false
-}
-
-fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> HashMap<String, f64> {
-    let mut scores = HashMap::new();
-    let q_terms = tokenize_search(query);
-    if entries.is_empty() || q_terms.is_empty() {
-        return scores;
-    }
-
-    let n_docs = entries.len() as f64;
-    let mut doc_tfs: Vec<HashMap<String, usize>> = Vec::with_capacity(entries.len());
-    let mut doc_lens: Vec<usize> = Vec::with_capacity(entries.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
-
-    for e in entries {
-        let mut combined = e.body.clone();
-        for kw in &e.keywords {
-            combined.push(' ');
-            combined.push_str(kw);
-        }
-        if !e.event_date.is_empty() {
-            combined.push(' ');
-            combined.push_str(&e.event_date);
-        }
-        let toks = tokenize_search(&combined);
-        doc_lens.push(toks.len().max(1));
-        let mut tf = HashMap::new();
-        let mut seen = HashSet::new();
-        for t in toks {
-            *tf.entry(t.clone()).or_insert(0) += 1;
-            if seen.insert(t.clone()) {
-                *df.entry(t).or_insert(0) += 1;
-            }
-        }
-        doc_tfs.push(tf);
-    }
-
-    let avgdl = (doc_lens.iter().sum::<usize>() as f64 / n_docs).max(1.0);
-    let k1 = 1.2f64;
-    let b = 0.75f64;
-
-    let mut base_scores = vec![0.0f64; entries.len()];
-    for (idx, tf_map) in doc_tfs.iter().enumerate() {
-        let dl = doc_lens[idx] as f64;
-        let mut s = 0.0f64;
-        for qt in &q_terms {
-            if let Some(&f) = tf_map.get(qt) {
-                let doc_freq = df.get(qt).copied().unwrap_or(1) as f64;
-                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-                let num = (f as f64) * (k1 + 1.0);
-                let den = (f as f64) + k1 * (1.0 - b + b * dl / avgdl);
-                s += idf * (num / den);
-            }
-        }
-        base_scores[idx] = s;
-    }
-
-    // 1-hop `related` graph propagation (0.25 bridge boost)
-    let id_to_idx: HashMap<&str, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.id.as_str(), i))
-        .collect();
-    let mut final_scores = base_scores.clone();
-    for (idx, e) in entries.iter().enumerate() {
-        if base_scores[idx] > 0.0 {
-            for rel_id in &e.related {
-                if let Some(&target_i) = id_to_idx.get(rel_id.as_str()) {
-                    final_scores[target_i] += 0.25 * base_scores[idx];
-                }
-            }
-        }
-    }
-
-    for (idx, e) in entries.iter().enumerate() {
-        if final_scores[idx] > 0.0 {
-            scores.insert(e.id.clone(), final_scores[idx]);
-        }
-    }
-    scores
-}
-
-fn tokenize_search(text: &str) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Script {
-        Kanji,
-        Katakana,
-        Hiragana,
-    }
-
-    let mut out = Vec::new();
-    let mut ascii_buf = String::new();
-    let mut cjk_buf: Vec<char> = Vec::new();
-    let mut cjk_script: Option<Script> = None;
-
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if buf.is_empty() {
-            return;
-        }
-        let parts = split_camel_case(buf);
-        if parts.len() > 1 {
-            for p in &parts {
-                out.push(stem_en_lite(&p.to_ascii_lowercase()));
-            }
-            out.push(stem_en_lite(&buf.to_ascii_lowercase()));
-        } else {
-            out.push(stem_en_lite(&buf.to_ascii_lowercase()));
-        }
-        buf.clear();
-    };
-    let flush_cjk = |buf: &mut Vec<char>, script: &mut Option<Script>, out: &mut Vec<String>| {
-        if buf.len() == 1 {
-            out.push(buf[0].to_string());
-        } else if buf.len() >= 2 {
-            for w in buf.windows(2) {
-                let bi: String = w.iter().collect();
-                if !is_jp_stop_bigram(&bi) {
-                    out.push(bi);
-                }
-            }
-            for &ch in buf.iter() {
-                if is_kanji(ch) {
-                    out.push(ch.to_string());
-                }
-            }
-        }
-        buf.clear();
-        *script = None;
-    };
-
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
-            ascii_buf.push(ch);
-        } else {
-            let next_script = if is_kanji(ch) {
-                Some(Script::Kanji)
-            } else if is_katakana(ch) {
-                Some(Script::Katakana)
-            } else if is_hiragana(ch) {
-                Some(Script::Hiragana)
-            } else {
-                None
-            };
-            if let Some(sc) = next_script {
-                flush_ascii(&mut ascii_buf, &mut out);
-                if cjk_script.is_some() && cjk_script != Some(sc) {
-                    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
-                }
-                cjk_script = Some(sc);
-                cjk_buf.push(ch);
-            } else {
-                flush_ascii(&mut ascii_buf, &mut out);
-                flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
-            }
-        }
-    }
-    flush_ascii(&mut ascii_buf, &mut out);
-    flush_cjk(&mut cjk_buf, &mut cjk_script, &mut out);
-    out
-}
-
-fn split_camel_case(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    if bytes.len() <= 1 {
-        return vec![s];
-    }
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let curr = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        let is_boundary = (prev.is_ascii_lowercase() || prev.is_ascii_digit())
-            && curr.is_ascii_uppercase()
-            || (prev.is_ascii_uppercase()
-                && curr.is_ascii_uppercase()
-                && next.is_some_and(|n| n.is_ascii_lowercase()));
-        if is_boundary {
-            parts.push(&s[start..i]);
-            start = i;
-        }
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-fn sentence_overlap_score(sent: &str, q_terms: &[String]) -> f64 {
-    if q_terms.is_empty() {
-        return 1.0;
-    }
-    let s_terms: HashSet<String> = tokenize_search(sent).into_iter().collect();
-    let hits = q_terms.iter().filter(|qt| s_terms.contains(*qt)).count();
-    hits as f64 / (q_terms.len() as f64)
-}
-
-fn split_clean_sentences(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in body.chars() {
-        if ch == '\n' {
-            let t = cur.trim();
-            if !t.is_empty() {
-                out.push(t.to_string());
-            }
-            cur.clear();
-            continue;
-        }
-        cur.push(ch);
-        if matches!(ch, '。' | '！' | '？' | '!' | '?') {
-            let t = cur.trim();
-            if !t.is_empty() {
-                out.push(t.to_string());
-            }
-            cur.clear();
-        }
-    }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
-}
-
-fn strip_headings_and_clean_body(body_raw: &str, event_date: &str) -> String {
-    let mut lines = Vec::new();
-    for line in body_raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let cleaned = t.strip_prefix("- ").unwrap_or(t).trim();
-        if !cleaned.is_empty() {
-            lines.push(resolve_relative_date_additive(cleaned, event_date));
-        }
-    }
-    lines.join("\n")
-}
-
-/// Additive relative-date grounding (`yesterday` / `昨日` / `翌日`) when `event_date` is ISO `YYYY-MM-DD`.
-fn resolve_relative_date_additive(line: &str, event_date: &str) -> String {
-    if event_date.len() != 10 || line.contains(event_date) || line.contains('[') {
-        return line.to_string();
-    }
-    let Some(base_days) = parse_iso_days(event_date) else {
-        return line.to_string();
-    };
-    let lower = line.to_ascii_lowercase();
-    let offset = if line.contains("一昨日") {
-        Some(-2)
-    } else if line.contains("明後日") || lower.contains("day after tomorrow") {
-        Some(2)
-    } else if line.contains("昨日") || lower.contains("yesterday") {
-        Some(-1)
-    } else if line.contains("明日") || line.contains("翌日") || lower.contains("tomorrow") {
-        Some(1)
-    } else if line.contains("今日") || line.contains("本日") || lower.contains("today") {
-        Some(0)
-    } else if line.contains("来週") || lower.contains("next week") {
-        Some(7)
-    } else if line.contains("先週") || lower.contains("last week") {
-        Some(-7)
-    } else if line.contains("来月") || lower.contains("next month") {
-        Some(30)
-    } else if line.contains("先月") || lower.contains("last month") {
-        Some(-30)
-    } else if line.contains("来年") || lower.contains("next year") {
-        Some(365)
-    } else if line.contains("去年") || line.contains("昨年") || lower.contains("last year") {
-        Some(-365)
-    } else {
-        parse_relative_n_days(line, &lower)
-    };
-
-    if let Some(delta) = offset {
-        let iso = days_to_iso(base_days + delta);
-        format!("{line} [{iso}]")
-    } else {
-        line.to_string()
-    }
-}
-
-fn stem_en_lite(w: &str) -> String {
-    if w.len() <= 3 {
-        return w.to_string();
-    }
-    if w.len() > 4 && (w.ends_with("ies") || w.ends_with("ied")) {
-        return format!("{}y", &w[..w.len() - 3]);
-    }
-    for suf in [
-        "ingly", "ation", "ment", "ness", "ings", "ing", "ed", "es", "ly", "er", "s",
-    ] {
-        if w.len() > suf.len() + 2 && w.ends_with(suf) {
-            return w[..w.len() - suf.len()].to_string();
-        }
-    }
-    w.to_string()
-}
-
-fn unquote(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-fn parse_bracket_list(s: &str) -> Vec<String> {
-    let inner = s
-        .trim()
-        .strip_prefix('[')
-        .and_then(|x| x.strip_suffix(']'))
-        .unwrap_or(s);
-    inner
-        .split(',')
-        .map(|item| unquote(item.trim()))
-        .filter(|item| !item.is_empty())
-        .collect()
-}
-
-fn is_hiragana(c: char) -> bool {
-    ('\u{3040}'..='\u{309F}').contains(&c)
-}
-
-fn parse_relative_n_days(line: &str, lower: &str) -> Option<i64> {
-    if let Some(idx) = line.find("日前") {
-        let digits: String = line[..idx]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if let Ok(n) = digits.parse::<i64>() {
-            return Some(-n);
-        }
-    }
-    if let Some(idx) = line.find("日後") {
-        let digits: String = line[..idx]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if let Ok(n) = digits.parse::<i64>() {
-            return Some(n);
-        }
-    }
-    if let Some(idx) = lower.find(" days ago") {
-        let digits: String = lower[..idx]
-            .trim_end()
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if let Ok(n) = digits.parse::<i64>() {
-            return Some(-n);
-        }
-    }
-    if let Some(idx) = lower.find("in ") {
-        let rest = &lower[idx + 3..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() && rest[digits.len()..].starts_with(" days") {
-            if let Ok(n) = digits.parse::<i64>() {
-                return Some(n);
-            }
-        }
-    }
-    None
-}
-
-fn is_kanji(c: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&c)
-}
-
-fn is_katakana(c: char) -> bool {
-    ('\u{30a0}'..='\u{30ff}').contains(&c)
-}
-
-fn is_cjk_or_kana(c: char) -> bool {
-    ('\u{3040}'..='\u{30ff}').contains(&c) || is_kanji(c)
-}
-
-fn is_jp_stop_bigram(bi: &str) -> bool {
-    matches!(bi, "こと" | "もの" | "ため" | "これ" | "それ" | "よう")
-}
-
-fn first_summary_line(body: &str) -> String {
-    let line = body.lines().next().unwrap_or("").trim();
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() > 40 {
-        let head: String = chars[..40].iter().collect();
-        format!("{head}…")
-    } else {
-        line.to_string()
-    }
-}
-
-fn sanitize_rel_path(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '/' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
-fn json_str_inner(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Converts ISO `YYYY-MM-DD` to days since 1970-01-01 (Howard Hinnant civil calendar algorithm).
-pub fn parse_iso_days(s: &str) -> Option<i64> {
-    let b = s.trim().as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let y: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
-    let m: i64 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
-    let d: i64 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y_adj = y - if m <= 2 { 1 } else { 0 };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-pub fn days_to_iso(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
-
-// ============================================================================
-// Deterministic Zero-LLM Write-Time Ingestion (`babelea-minidora ingest`)
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct IngestOptions {
@@ -1357,25 +1374,20 @@ pub struct IngestReport {
     pub total_active: usize,
 }
 
-/// Distills raw conversation turns or plain notes into canonical Neveremem Markdown entries
-/// (`<repo_dir>/entries/*.md`) with zero LLM calls:
-/// - Segments clauses & strips markdown bullets / speaker labels
-/// - Classifies `EntryType` (`fact | episode | intention`), `subject` (`self | counterpart | world`),
-///   `depth` (`core | surface`), `salience` (`1..=5`), and searchable `keywords`
-/// - Deduplicates confirmed memories in place (refreshing `updated` & resurfacing `settled`)
-/// - Supersedes older conflicting same-topic `surface` facts by sinking them to `settled`
-/// - Auto-links 1-hop `related` edges and rebuilds `INDEX.md` + `index.json`
 pub fn ingest_raw_text_to_repo(
     repo_dir: &Path,
     raw_text: &str,
     opts: &IngestOptions,
 ) -> Result<IngestReport, String> {
-    let entries_dir = repo_dir.join("entries");
+    let root_dir = repo_root_dir(repo_dir);
+    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let entries_dir = root_dir.join("entries");
     fs::create_dir_all(&entries_dir)
         .map_err(|e| format!("failed to create {}: {e}", entries_dir.display()))?;
 
-    let mut existing = load_memory_repo(repo_dir).unwrap_or_default();
+    let mut existing = load_memory_repo(root_dir)?;
     let mut report = IngestReport::default();
+    let base_day = parse_iso_day(&opts.today_iso);
 
     let statements = extract_ingest_statements(raw_text);
     for stmt in statements {
@@ -1394,14 +1406,13 @@ pub fn ingest_raw_text_to_repo(
             .unwrap_or_else(|| score_ingest_salience(&stmt, etype, depth))
             .clamp(1, 5);
 
-        let grounded_preview = if !opts.today_iso.is_empty() {
-            resolve_relative_date_additive(&stmt, &opts.today_iso)
+        let grounded_preview = if let Some(day) = base_day {
+            resolve_relative_date_additive(&stmt, day)
         } else {
             stmt.clone()
         };
         let new_sig = DedupSignature::from_text(&grounded_preview);
 
-        // 1. Check near-duplicate confirmation (same digits & negation polarity)
         let mut confirmed_idx = None;
         for (idx, old) in existing.iter().enumerate() {
             let old_sig = DedupSignature::from_text(&old.body);
@@ -1414,25 +1425,26 @@ pub fn ingest_raw_text_to_repo(
             let old = &mut existing[idx];
             old.updated = opts.today_iso.clone();
             old.salience = old.salience.max(salience);
+            if old.status != "active" {
+                old.status = "active".to_string();
+            }
             if old.depth == Depth::Settled && depth == Depth::Surface {
                 old.depth = Depth::Surface;
             }
             if opts.pin {
                 old.pin = true;
             }
-            fs::write(&old.path, serialize_entry_markdown(old)).map_err(|e| e.to_string())?;
+            write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
             if !report.updated_ids.contains(&old.id) {
                 report.updated_ids.push(old.id.clone());
             }
             continue;
         }
 
-        // 2. Build new deterministic entry ID and keywords
         let keywords = extract_ingest_keywords(&stmt);
         let new_id = generate_deterministic_entry_id(etype, &stmt, &existing);
         let new_topic = extract_statement_topic_head(&stmt);
 
-        // 3. Check temporal supersession & 1-hop related graph links against existing entries
         let mut related_ids: Vec<String> = Vec::new();
         for old in &mut existing {
             let mut linked = false;
@@ -1449,8 +1461,7 @@ pub fn ingest_raw_text_to_repo(
                     if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
                         old.related.push(new_id.clone());
                     }
-                    fs::write(&old.path, serialize_entry_markdown(old))
-                        .map_err(|e| e.to_string())?;
+                    write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
                     if !report.superseded_ids.contains(&old.id) {
                         report.superseded_ids.push(old.id.clone());
                     }
@@ -1461,7 +1472,7 @@ pub fn ingest_raw_text_to_repo(
             if !linked && shares_strong_keyword_bridge(&keywords, &old.keywords, &old.body) {
                 if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
                     old.related.push(new_id.clone());
-                    let _ = fs::write(&old.path, serialize_entry_markdown(old));
+                    write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
                 }
                 linked = true;
             }
@@ -1496,13 +1507,271 @@ pub fn ingest_raw_text_to_repo(
             locked: depth == Depth::Core,
             body: grounded_preview,
         };
-        fs::write(&path, serialize_entry_markdown(&entry)).map_err(|e| e.to_string())?;
+        write_neveremem_atomic(&path, &serialize_entry_markdown(&entry))?;
         report.created_ids.push(new_id);
         existing.push(entry);
     }
 
-    report.total_active = build_repository_index(repo_dir)?;
+    report.total_active = build_repository_index(root_dir)?;
     Ok(report)
+}
+
+fn score_entries_bm25(entries: &[&MemoryEntry], query: &str) -> HashMap<String, f64> {
+    let mut scores = HashMap::new();
+    let q_terms = content_stems(query);
+    let q_phon = crate::reasoning::extract_phonetic_tokens(query);
+    if entries.is_empty() || (q_terms.is_empty() && q_phon.is_empty()) {
+        return scores;
+    }
+
+    let n_docs = entries.len() as f64;
+    let mut doc_tfs: Vec<HashMap<String, usize>> = Vec::with_capacity(entries.len());
+    let mut doc_phons: Vec<Vec<crate::reasoning::PhoneticToken>> =
+        Vec::with_capacity(if q_phon.is_empty() { 0 } else { entries.len() });
+    let mut doc_lens: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut df: HashMap<String, usize> = HashMap::new();
+
+    for e in entries {
+        let mut combined = e.body.clone();
+        for kw in &e.keywords {
+            combined.push(' ');
+            combined.push_str(kw);
+        }
+        if !e.event_date.is_empty() {
+            combined.push(' ');
+            combined.push_str(&e.event_date);
+        }
+        if !q_phon.is_empty() {
+            doc_phons.push(crate::reasoning::extract_phonetic_tokens(&combined));
+        }
+        let toks = content_stems(&combined);
+        doc_lens.push(toks.len().max(1));
+        let mut tf = HashMap::new();
+        let mut seen = HashSet::new();
+        for t in toks {
+            *tf.entry(t.clone()).or_insert(0) += 1;
+            if seen.insert(t.clone()) {
+                *df.entry(t).or_insert(0) += 1;
+            }
+        }
+        doc_tfs.push(tf);
+    }
+
+    let avgdl = (doc_lens.iter().sum::<usize>() as f64 / n_docs).max(1.0);
+    let mut base_scores = vec![0.0f64; entries.len()];
+    for (idx, tf_map) in doc_tfs.iter().enumerate() {
+        let dl = doc_lens[idx] as f64;
+        let mut s = 0.0f64;
+        for qt in &q_terms {
+            if let Some(&f) = tf_map.get(qt) {
+                let doc_freq = df.get(qt).copied().unwrap_or(1) as f64;
+                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                s += bm25_term_score(f as f64, dl, avgdl, idf, 1.2, 0.75);
+            }
+        }
+        if !q_phon.is_empty() {
+            let xhits =
+                crate::reasoning::count_cross_script_phonetic_hits(&q_phon, &doc_phons[idx]);
+            if xhits > 0 {
+                s += (xhits as f64) * 2.4;
+            }
+        }
+        base_scores[idx] = s;
+    }
+
+    let id_to_idx: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    let mut final_scores = base_scores.clone();
+    for (idx, e) in entries.iter().enumerate() {
+        if base_scores[idx] > 0.0 {
+            for rel_id in &e.related {
+                if let Some(&target_i) = id_to_idx.get(rel_id.as_str()) {
+                    final_scores[target_i] += 0.25 * base_scores[idx];
+                }
+            }
+        }
+    }
+
+    for (idx, e) in entries.iter().enumerate() {
+        if final_scores[idx] > 0.0 {
+            scores.insert(e.id.clone(), final_scores[idx]);
+        }
+    }
+    scores
+}
+
+fn sentence_overlap_score(sent: &str, query: &str, q_terms: &[String]) -> f64 {
+    if q_terms.is_empty() {
+        return 1.0;
+    }
+    let s_terms: HashSet<String> = content_stems(sent).into_iter().collect();
+    let s_phon = crate::reasoning::extract_phonetic_tokens(sent);
+    let xscript_stems = crate::reasoning::cross_script_covered_query_stems(query, &s_phon);
+    let hits = q_terms
+        .iter()
+        .filter(|qt| s_terms.contains(*qt) || xscript_stems.contains(*qt))
+        .count();
+    hits as f64 / (q_terms.len() as f64)
+}
+
+fn is_sentence_period_abbreviation(cur_with_dot: &str) -> bool {
+    let without_dot = cur_with_dot.strip_suffix('.').unwrap_or(cur_with_dot);
+    let token = without_dot
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '—' | '–'))
+        .next()
+        .unwrap_or("");
+    if token.is_empty() {
+        return true;
+    }
+    // Single-letter initials (e.g., "J.") or multi-dot abbreviations (e.g., "e.g.", "i.e.", "U.S.").
+    if token.len() == 1 && token.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    if token.contains('.') {
+        return true;
+    }
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "eg" | "ie"
+            | "fig" | "no" | "vol" | "inc" | "ltd" | "co"
+    )
+}
+
+fn split_clean_sentences(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+        let next_is_boundary = chars
+            .peek()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '”' | '’'));
+        let is_sentence_end = matches!(ch, '。' | '！' | '？' | '!' | '?')
+            || (ch == '.' && next_is_boundary && !is_sentence_period_abbreviation(&cur));
+        if is_sentence_end {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn strip_headings_and_clean_body(body_raw: &str, event_date: &str) -> String {
+    let base_day = parse_iso_day(event_date);
+    let mut lines = Vec::new();
+    for line in body_raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let cleaned = t.strip_prefix("- ").unwrap_or(t).trim();
+        if !cleaned.is_empty() {
+            if let Some(day) = base_day {
+                lines.push(resolve_relative_date_additive(cleaned, day));
+            } else {
+                lines.push(cleaned.to_string());
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn unquote(s: &str) -> String {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_bracket_list(s: &str) -> Vec<String> {
+    let inner = s
+        .trim()
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(s);
+    inner
+        .split(',')
+        .map(|item| unquote(item.trim()))
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn first_summary_line(body: &str) -> String {
+    let line = body.lines().next().unwrap_or("").trim();
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() > 40 {
+        let head: String = chars[..40].iter().collect();
+        format!("{head}…")
+    } else {
+        line.to_string()
+    }
+}
+
+fn sanitize_rel_path(s: &str) -> String {
+    let mut segments = Vec::new();
+    for raw_seg in s.split(['/', '\\']) {
+        let mut cleaned: String = raw_seg
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        cleaned = cleaned.trim_matches('-').to_string();
+        if !cleaned.is_empty() {
+            segments.push(cleaned);
+        }
+    }
+    if segments.is_empty() {
+        "unnamed".to_string()
+    } else {
+        segments.join("/")
+    }
+}
+
+fn json_str_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn extract_ingest_statements(raw: &str) -> Vec<String> {
@@ -1512,7 +1781,15 @@ fn extract_ingest_statements(raw: &str) -> Vec<String> {
         if t.is_empty() || t.starts_with('#') || t == "---" {
             continue;
         }
-        for pfx in ["- ", "* ", "・", "User:", "Assistant:", "ユーザー:", "アシスタント:"] {
+        for pfx in [
+            "- ",
+            "* ",
+            "・",
+            "User:",
+            "Assistant:",
+            "ユーザー:",
+            "アシスタント:",
+        ] {
             if let Some(rest) = t.strip_prefix(pfx) {
                 t = rest.trim();
             }
@@ -1534,10 +1811,16 @@ fn extract_ingest_statements(raw: &str) -> Vec<String> {
 }
 
 fn is_trivial_greeting(s: &str) -> bool {
-    let core = s.trim_end_matches(|c| matches!(c, '。' | '！' | '!' | '.'));
+    let core = s.trim_end_matches(['。', '！', '!', '.']);
     matches!(
         core,
-        "こんにちは" | "こんばんは" | "おはよう" | "ありがとう" | "ありがとうございます" | "了解" | "了解です"
+        "こんにちは"
+            | "こんばんは"
+            | "おはよう"
+            | "ありがとう"
+            | "ありがとうございます"
+            | "了解"
+            | "了解です"
     )
 }
 
@@ -1597,7 +1880,10 @@ fn is_core_persona_statement(s: &str, subject: &str) -> bool {
 
 fn score_ingest_salience(s: &str, etype: EntryType, depth: Depth) -> i32 {
     let mut sc = 3;
-    if etype == EntryType::Intention || depth == Depth::Core || s.chars().any(|c| c.is_ascii_digit()) {
+    if etype == EntryType::Intention
+        || depth == Depth::Core
+        || s.chars().any(|c| c.is_ascii_digit())
+    {
         sc += 1;
     }
     if s.contains("本番")
@@ -1631,6 +1917,98 @@ fn has_relative_date_token(s: &str) -> bool {
         || low.contains("last week")
 }
 
+fn is_en_ingest_stopword(low: &str) -> bool {
+    matches!(
+        low,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "is"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "not"
+            | "but"
+            | "or"
+            | "as"
+            | "at"
+            | "by"
+            | "in"
+            | "of"
+            | "on"
+            | "to"
+            | "an"
+            | "it"
+            | "its"
+            | "we"
+            | "our"
+            | "you"
+            | "your"
+            | "they"
+            | "their"
+            | "he"
+            | "she"
+            | "his"
+            | "her"
+            | "my"
+            | "me"
+            | "us"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "before"
+            | "then"
+            | "than"
+            | "also"
+            | "just"
+            | "very"
+            | "more"
+            | "most"
+            | "some"
+            | "any"
+            | "all"
+            | "no"
+            | "so"
+            | "up"
+            | "out"
+            | "if"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "what"
+            | "how"
+            | "why"
+            | "there"
+            | "here"
+            | "today"
+            | "yesterday"
+            | "tomorrow"
+    )
+}
+
 fn extract_ingest_keywords(s: &str) -> Vec<String> {
     let mut kws = Vec::new();
     let chars: Vec<char> = s.chars().collect();
@@ -1645,7 +2023,10 @@ fn extract_ingest_keywords(s: &str) -> Vec<String> {
             }
             if i - st >= 2 {
                 let w: String = chars[st..i].iter().collect();
-                if !kws.contains(&w) {
+                let low = w.to_ascii_lowercase();
+                if !is_en_ingest_stopword(&low)
+                    && !kws.iter().any(|k: &String| k.eq_ignore_ascii_case(&w))
+                {
                     kws.push(w);
                 }
             }
@@ -1655,7 +2036,8 @@ fn extract_ingest_keywords(s: &str) -> Vec<String> {
                 i += 1;
             }
             let w: String = chars[st..i].iter().collect();
-            if !matches!(w.as_str(), "私" | "相手" | "今日" | "昨日" | "明日") && !kws.contains(&w)
+            if !matches!(w.as_str(), "私" | "相手" | "今日" | "昨日" | "明日")
+                && !kws.contains(&w)
             {
                 kws.push(w);
             }
@@ -1707,7 +2089,9 @@ fn extract_statement_topic_head(s: &str) -> String {
         }
     }
     let low = clean.to_ascii_lowercase();
-    for sep in [" is ", " was ", " uses ", " used ", " runs ", " ran ", " migrated "] {
+    for sep in [
+        " is ", " was ", " uses ", " used ", " runs ", " ran ", " migrated ",
+    ] {
         if let Some(idx) = low.find(sep) {
             let before = low[..idx].trim();
             let clause = before.rsplit(',').next().unwrap_or(before).trim();
@@ -1732,14 +2116,22 @@ fn is_superseding_conflict(old_body: &str, new_body: &str) -> bool {
     }
     let old_sig = DedupSignature::from_text(old_body);
     let new_sig = DedupSignature::from_text(new_body);
-    if !old_sig.digits.is_empty() && !new_sig.digits.is_empty() && old_sig.digits != new_sig.digits {
+    if !old_sig.digits.is_empty() && !new_sig.digits.is_empty() && old_sig.digits != new_sig.digits
+    {
         return true;
     }
     if old_sig.negations != new_sig.negations {
         return true;
     }
-    // Same domain suffix (e.g. both talk about `リージョン`, `曜日`, `ポート`, `hosted in`, `データベース`)
-    for domain in ["リージョン", "曜日", "ポート", "ホテル", "旅館", "hosted in", "database"] {
+    for domain in [
+        "リージョン",
+        "曜日",
+        "ポート",
+        "ホテル",
+        "旅館",
+        "hosted in",
+        "database",
+    ] {
         if old_body.to_ascii_lowercase().contains(domain)
             && new_body.to_ascii_lowercase().contains(domain)
         {
@@ -1804,80 +2196,28 @@ fn generate_deterministic_entry_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::O200kTokenizer;
 
     #[test]
-    fn test_tokenize_code_identifiers() {
-        let camel = tokenize_search("getUserById");
-        assert!(camel.contains(&"get".to_string()));
-        assert!(camel.contains(&"user".to_string()));
-        assert!(camel.contains(&"by".to_string()));
-        assert!(camel.contains(&"id".to_string()));
-
-        let acronym = tokenize_search("HTTPServer");
-        assert!(acronym.contains(&"http".to_string()));
-        assert!(acronym.contains(&"serv".to_string()) || acronym.contains(&"server".to_string()));
-
-        let snake = tokenize_search("parse_iso_days");
-        assert!(snake.contains(&"pars".to_string()) || snake.contains(&"parse".to_string()));
-        assert!(snake.contains(&"iso".to_string()));
-        assert!(snake.contains(&"day".to_string()) || snake.contains(&"days".to_string()));
-    }
-
-    #[test]
-    fn test_tokenize_japanese_scripts() {
-        let mixed = tokenize_search("食べる");
-        assert!(mixed.contains(&"食".to_string()));
-        assert!(mixed.contains(&"べる".to_string()));
-
-        let kata_kanji = tokenize_search("メモリ検索");
-        assert!(kata_kanji.contains(&"メモ".to_string()));
-        assert!(kata_kanji.contains(&"モリ".to_string()));
-        assert!(kata_kanji.contains(&"検索".to_string()));
-    }
-
-    #[test]
-    fn test_relative_date_resolution() {
-        assert_eq!(
-            resolve_relative_date_additive("昨日バグを直した", "2026-12-14"),
-            "昨日バグを直した [2026-12-13]"
-        );
-        assert_eq!(
-            resolve_relative_date_additive("明後日にリリース", "2026-12-14"),
-            "明後日にリリース [2026-12-16]"
-        );
-        assert_eq!(
-            resolve_relative_date_additive("3日前から動いている", "2026-12-14"),
-            "3日前から動いている [2026-12-11]"
-        );
-        assert_eq!(
-            resolve_relative_date_additive("Fixed 5 days ago", "2026-12-14"),
-            "Fixed 5 days ago [2026-12-09]"
-        );
-        assert_eq!(
-            resolve_relative_date_additive("Deploy in 2 days", "2026-12-14"),
-            "Deploy in 2 days [2026-12-16]"
-        );
-    }
-
-    #[test]
-    fn test_ingest_creates_classifies_supersedes_and_indexes() {
-        let tmp = std::env::temp_dir().join(format!("babelea_ingest_test_{}", std::process::id()));
+    fn neveremem_ingest_supersedes_packs_within_exact_budget_and_decays() {
+        let tmp = std::env::temp_dir().join(format!(
+            "babelea_general_neveremem_test_{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&tmp);
 
-        // Day 1: ingest initial region fact + umbrella fact
         let opts1 = IngestOptions {
-            today_iso: "2026-12-10".to_string(),
+            today_iso: "2026-10-01".to_string(),
             ..Default::default()
         };
         let rep1 = ingest_raw_text_to_repo(
             &tmp,
-            "私は丁寧な日本語で話す。本番環境は大阪リージョンで稼働している。玄関の傘立てに折りたたみ傘を常備している。",
+            "私は丁寧な日本語で話す。本番環境は大阪リージョンで稼働している。玄関の傘立てに青い折りたたみ傘を常備している。",
             &opts1,
         )
         .unwrap();
         assert_eq!(rep1.created_ids.len(), 3);
 
-        // Day 2: ingest superseding Tokyo migration + related rain intention
         let opts2 = IngestOptions {
             today_iso: "2026-12-14".to_string(),
             ..Default::default()
@@ -1889,36 +2229,305 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep2.created_ids.len(), 2);
-        assert_eq!(
-            rep2.superseded_ids.len(),
-            1,
-            "Osaka entry should be superseded to settled"
-        );
+        assert_eq!(rep2.superseded_ids.len(), 1);
 
         let entries = load_memory_repo(&tmp).unwrap();
-        assert_eq!(entries.len(), 5);
-        let osaka = entries
-            .iter()
-            .find(|e| e.body.contains("大阪リージョン"))
-            .unwrap();
-        assert_eq!(osaka.depth, Depth::Settled);
-
-        let tokyo = entries
-            .iter()
-            .find(|e| e.body.contains("東京リージョン"))
-            .unwrap();
-        assert_eq!(tokyo.depth, Depth::Surface);
-        assert!(tokyo.body.contains("[2026-12-13]"));
-
-        let intent = entries
-            .iter()
-            .find(|e| e.etype == EntryType::Intention)
-            .unwrap();
-        assert_eq!(intent.subject, "self");
-        assert!(!intent.related.is_empty(), "should auto-link umbrella fact");
+        let tok = O200kTokenizer::new();
+        let inj = inject_within_budget_with_tokenizer(
+            &tok,
+            &entries,
+            "本番環境はどのリージョンですか？",
+            64,
+            Some("2026-12-14"),
+            None,
+        );
+        assert!(inj.used_tokens <= 64);
+        assert!(!inj.core_fused.is_empty());
+        assert!(inj.items.first().is_some_and(|s| s.contains("東京リージョン")));
         assert!(tmp.join("INDEX.md").is_file());
         assert!(tmp.join("index.json").is_file());
 
+        let (updated, _archived) = apply_deterministic_decay(&tmp, "2027-01-25").unwrap();
+        assert!(updated >= 1);
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compress_pack_strips_markers_and_guards_numeric_conflicts() {
+        let tok = O200kTokenizer::new();
+        let raw = "[CURRENT] API cost is 8 dollars per month.<|endoftext|>[PAST] API cost is 4 dollars per month.<|endoftext|>API cost is 8 dollars a month.";
+        let compressed = compress_pack_to_budget_with_tokenizer(&tok, raw, "API cost", 40);
+        assert!(compressed.used_tokens <= 40);
+        assert_eq!(compressed.items.len(), 2);
+        assert!(!compressed.to_unlabeled_prose().contains("[CURRENT]"));
+    }
+
+    #[test]
+    fn mem_decay_leaves_unrelated_markdown_untouched_outside_and_inside_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "babelea_issue1_neveremem_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Exact Issue #1 case: directory without `entries/` containing a normal Markdown note
+        let sample = base.join("sample");
+        fs::create_dir_all(&sample).unwrap();
+        let note_content = "---
+updated: 2026-01-01
+tags: [garden]
+---
+# Garden plan
+
+- Plant basil
+";
+        let sample_note = sample.join("note.md");
+        fs::write(&sample_note, note_content).unwrap();
+
+        let (upd, arch) = apply_deterministic_decay(&sample, "2026-02-01").unwrap();
+        assert_eq!((upd, arch), (0, 0));
+        assert_eq!(fs::read_to_string(&sample_note).unwrap(), note_content);
+        assert!(!sample.join("archive").exists());
+        assert!(!sample.join("INDEX.md").exists());
+
+        // 2. Unrelated Markdown note dropped directly inside `repo/entries/` + valid entry with Markdown formatting
+        let repo = base.join("repo");
+        let entries_dir = repo.join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+        let foreign_note = entries_dir.join("note.md");
+        fs::write(&foreign_note, note_content).unwrap();
+
+        let valid_formatted = "---
+id: garden-01
+type: fact
+subject: garden
+updated: 2026-01-01
+salience: 3
+status: active
+related: []
+---
+
+# Garden plan
+
+- Plant basil
+";
+        let valid_path = entries_dir.join("garden-01.md");
+        fs::write(&valid_path, valid_formatted).unwrap();
+
+        let (upd2, arch2) = apply_deterministic_decay(&repo, "2026-02-01").unwrap();
+        assert_eq!((upd2, arch2), (1, 0));
+        assert_eq!(
+            fs::read_to_string(&foreign_note).unwrap(),
+            note_content,
+            "unrecognized Markdown note inside entries/ must remain byte-for-byte untouched"
+        );
+        let decayed_valid = fs::read_to_string(&valid_path).unwrap();
+        assert!(decayed_valid.contains("depth: settled
+"));
+        assert!(
+            decayed_valid.contains("# Garden plan
+
+- Plant basil
+"),
+            "valid Neveremem entry must preserve headings and list markers in disk body: {decayed_valid}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_rel_path_blocks_leading_slash_and_traversal_in_index_generation() {
+        assert_eq!(sanitize_rel_path("/tmp/escaped"), "tmp/escaped");
+        assert_eq!(sanitize_rel_path("///../etc//passwd"), "etc/passwd");
+        assert_eq!(sanitize_rel_path("...///"), "unnamed");
+    }
+
+    #[test]
+    fn issue3_empty_entries_dir_preserves_foreign_indexes_while_genuine_store_refreshes_last_archived_entry() {
+        let base = std::env::temp_dir().join(format!(
+            "babelea_issue3_neveremem_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Disposable directory with empty `entries/` + unrelated `INDEX.md` and `index.json`
+        let sample = base.join("sample");
+        fs::create_dir_all(sample.join("entries")).unwrap();
+        let orig_md = "# Project guide\n";
+        let orig_json = "{\"keep\":true}\n";
+        fs::write(sample.join("INDEX.md"), orig_md).unwrap();
+        fs::write(sample.join("index.json"), orig_json).unwrap();
+
+        let (upd, arch) = apply_deterministic_decay(&sample, "2026-02-01").unwrap();
+        assert_eq!((upd, arch), (0, 0));
+        let active = refresh_repository_index_after_decay(&sample, upd, arch).unwrap();
+        assert_eq!(active, 0);
+        assert_eq!(fs::read_to_string(sample.join("INDEX.md")).unwrap(), orig_md);
+        assert_eq!(fs::read_to_string(sample.join("index.json")).unwrap(), orig_json);
+        // Even direct build_repository_index must refuse to clobber foreign index files
+        assert!(build_repository_index(&sample).is_err());
+
+        // 1b. Lowercase `index.md` collision guard (case-insensitive filesystem safety)
+        let sample_ci = base.join("sample_ci");
+        fs::create_dir_all(sample_ci.join("entries")).unwrap();
+        fs::write(sample_ci.join("index.md"), "# Lowercase guide\n").unwrap();
+        let (u_ci, a_ci) = apply_deterministic_decay(&sample_ci, "2026-02-01").unwrap();
+        assert_eq!(refresh_repository_index_after_decay(&sample_ci, u_ci, a_ci).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(sample_ci.join("index.md")).unwrap(),
+            "# Lowercase guide\n"
+        );
+        assert!(build_repository_index(&sample_ci).is_err());
+
+        // 2. Genuine store that archives its very last active entry MUST refresh its own indexes
+        let genuine = base.join("genuine");
+        let rep = ingest_raw_text_to_repo(
+            &genuine,
+            "昨日、テスト用の仮サーバーを一時起動した。",
+            &IngestOptions {
+                today_iso: "2026-01-01".to_string(),
+                salience_override: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.created_ids.len(), 1);
+        assert!(fs::read_to_string(genuine.join("INDEX.md")).unwrap().contains(&rep.created_ids[0]));
+        assert!(fs::read_to_string(genuine.join("index.json")).unwrap().contains(&rep.created_ids[0]));
+
+        // 45 days later, the sole salience=1 episode decays to 0 and is archived
+        let (g_upd, g_arch) = apply_deterministic_decay(&genuine, "2026-02-15").unwrap();
+        assert_eq!((g_upd, g_arch), (0, 1));
+        let g_active = refresh_repository_index_after_decay(&genuine, g_upd, g_arch).unwrap();
+        assert_eq!(g_active, 0);
+        assert_eq!(fs::read_to_string(genuine.join("INDEX.md")).unwrap(), "# INDEX\n\n");
+        assert_eq!(fs::read_to_string(genuine.join("index.json")).unwrap(), "[\n\n]\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue80_frontmatter_handles_bom_trailing_spaces_and_body_hr() {
+        let raw = "\u{FEFF}---  \nid: bom-01\ntype: fact\nsubject: parser\nupdated: 2026-01-01\nsalience: 3\nstatus: active\nrelated: []\n---   \n\nFirst paragraph.\n\n---\n\nSecond paragraph after hr.\n";
+        assert!(is_neveremem_entry_markdown(raw));
+        let entry = parse_entry_markdown(raw, Path::new("bom-01.md")).unwrap();
+        assert_eq!(entry.id, "bom-01");
+        assert!(entry.body.contains("First paragraph."));
+        assert!(entry.body.contains("Second paragraph after hr."));
+        assert!(extract_raw_markdown_body(raw).unwrap().contains("First paragraph."));
+
+        let empty_fm = "---\n---\nBody before hr\n---\nBody after hr\n";
+        let (fm, body) = split_frontmatter(empty_fm).unwrap();
+        assert_eq!(fm, "");
+        assert!(body.starts_with("Body before hr"));
+        assert!(!is_neveremem_entry_markdown(empty_fm));
+    }
+
+    #[test]
+    fn issue80_japanese_subject_and_nested_subject_do_not_collide() {
+        assert_eq!(sanitize_rel_path("日本語プロジェクト"), "日本語プロジェクト");
+        assert_ne!(sanitize_rel_path("プロジェクトA"), sanitize_rel_path("プロジェクトB"));
+        assert_eq!(sanitize_rel_path("仕事/設計"), "仕事/設計");
+
+        let base = std::env::temp_dir().join(format!("babelea_issue80_subj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entries_dir = base.join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+
+        // Populate enough entries to overflow INDEX_TOKEN_BUDGET and trigger both by_parent and by_subject
+        for i in 0..160 {
+            let (subj, par) = if i % 2 == 0 {
+                ("仕事/設計", "仕事/設計")
+            } else {
+                ("趣味/料理", "趣味/料理")
+            };
+            let md = format!(
+                "---\nid: ja-{i:03}\ntype: fact\nsubject: {subj}\nparent: {par}\nupdated: 2026-01-01\nsalience: 3\nstatus: active\nrelated: []\n---\n\n日本語エントリ本文 {i} の詳細なメモ内容です。\n"
+            );
+            fs::write(entries_dir.join(format!("ja-{i:03}.md")), md).unwrap();
+        }
+
+        assert_eq!(build_repository_index(&base).unwrap(), 160);
+        assert!(base.join("index").join("仕事/設計.md").is_file());
+        assert!(base.join("index").join("趣味/料理.md").is_file());
+        assert!(base.join("index").join("subject-仕事/設計.md").is_file());
+        assert!(base.join("index").join("subject-趣味/料理.md").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue80_ingest_normalizes_entries_dir_and_filters_english_stopwords() {
+        let kws = extract_ingest_keywords("The deployment for the Redis cluster and PostgreSQL replica");
+        assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("the")));
+        assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("for")));
+        assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("and")));
+        assert!(kws.iter().any(|k| k == "Redis"));
+        assert!(kws.iter().any(|k| k == "PostgreSQL"));
+
+        let base = std::env::temp_dir().join(format!("babelea_issue80_ingest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entries_dir = base.join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+
+        let rep = ingest_raw_text_to_repo(
+            &entries_dir,
+            "The production cache uses Valkey 8.",
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.created_ids.len(), 1);
+        assert!(!entries_dir.join("entries").exists(), "must not create nested entries/entries");
+        assert!(entries_dir.join(format!("{}.md", rep.created_ids[0])).is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue80_decay_preserves_fractional_days_and_atomic_archive() {
+        let base = std::env::temp_dir().join(format!("babelea_issue80_decay_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entries_dir = base.join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+
+        let ep = "---\nid: ep-01\ntype: episode\nsubject: test\nupdated: 2026-01-01\nsalience: 3\nstatus: active\nrelated: []\n---\n\nEpisode content.\n";
+        fs::write(entries_dir.join("ep-01.md"), ep).unwrap();
+
+        // Run decay at +45 days (2026-02-15): salience 3 -> 2, decayed = 2026-01-31 (+30d)
+        let (u1, a1) = apply_deterministic_decay(&base, "2026-02-15").unwrap();
+        assert_eq!((u1, a1), (1, 0));
+        let after1 = parse_entry_markdown(
+            &fs::read_to_string(entries_dir.join("ep-01.md")).unwrap(),
+            &entries_dir.join("ep-01.md"),
+        )
+        .unwrap();
+        assert_eq!(after1.salience, 2);
+        assert_eq!(after1.decayed, "2026-01-31");
+
+        // Run decay 15 days later at +60 days (2026-03-02): salience 2 -> 1
+        let (u2, a2) = apply_deterministic_decay(&base, "2026-03-02").unwrap();
+        assert_eq!((u2, a2), (1, 0));
+        let after2 = parse_entry_markdown(
+            &fs::read_to_string(entries_dir.join("ep-01.md")).unwrap(),
+            &entries_dir.join("ep-01.md"),
+        )
+        .unwrap();
+        assert_eq!(after2.salience, 1);
+        assert_eq!(after2.decayed, "2026-03-02");
+
+        // Pre-populate archive/ep-01.md to verify create_new picks ep-01-2.md without overwriting
+        fs::create_dir_all(base.join("archive")).unwrap();
+        fs::write(base.join("archive").join("ep-01.md"), "existing archive\n").unwrap();
+        let (u3, a3) = apply_deterministic_decay(&base, "2026-04-01").unwrap();
+        assert_eq!((u3, a3), (0, 1));
+        assert_eq!(
+            fs::read_to_string(base.join("archive").join("ep-01.md")).unwrap(),
+            "existing archive\n"
+        );
+        assert!(base.join("archive").join("ep-01-2.md").is_file());
+        assert!(!entries_dir.join("ep-01.md").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

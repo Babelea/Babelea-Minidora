@@ -1,22 +1,87 @@
-//! `babelea-minidora` (`v0.8.1`): Zero-dependency Rust Minidora-dedicated deterministic
-//! Exoskeleton, Attention-Free Byte-RGB Engram Copy-Pointer, & Arbitrary-$N$ Swarm Reader
-//! (`N = 1 .. ∞`) powered by a built-in **Neveremem 100-token deterministic memory engine**
-//! for 100% frozen `summerAIO/minidora` (`PNRLM4ForByteRGB`, 3,420,160 shared parameters).
+//! Babelea — a knowledge layer one level above RAG.
+//!
+//! Pipeline stages, core types, and contracts from SPEC.md (v0.2).
+//! Write time: sentence atomization, normalization, date resolution,
+//! rule-based entity typing, and automatic supersession. Query time:
+//! deterministic surprisal retrieval, bridge expansion, submodular
+//! packing, and canonical serialization, all in token space. The
+//! reader is a replaceable component behind the [`reader::Reader`]
+//! trait.
 
+pub mod atomize;
 pub mod babelea;
 pub mod code_ast;
 pub mod engram;
 pub mod exoskeleton;
-pub mod neveremem;
 pub mod pnrlm4;
-pub mod reasoning;
 pub mod safetensors;
 pub mod stigmergy;
 pub mod swarm;
 pub mod vocab_layer;
+pub mod bpack;
+pub mod code;
+pub mod derive;
+pub mod entities;
+pub mod fact;
+pub mod federated;
+pub mod index;
+pub mod ingest;
+pub mod memory;
+pub mod neveremem;
+pub mod normalize;
+pub mod overlay;
+pub mod pack;
+pub mod reader;
+pub mod reasoning;
+pub mod repack;
+pub mod resolve;
+pub mod retrieve;
+pub mod serialize;
+pub mod serve;
+pub mod store;
+pub mod text_norm;
+pub mod tokenizer;
+pub mod tune;
+
+use fact::TokenId;
+use index::Index;
+use pack::{pack as run_pack, Pack, PackConfig};
+use reader::Reader;
+use retrieve::candidates_for_query;
+use serialize::{serialize, serialize_with_titles};
+use store::Store;
+use tokenizer::Tokenizer;
+
+/// End-to-end query: retrieve -> bridge-expand -> pack -> serialize ->
+/// reader. The store snapshot is pinned at entry; if the store changes
+/// mid-query the answer is still computed against the pinned version's
+/// data, because facts are read through values already selected.
+pub fn answer_query<R: Reader, T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    reader: &R,
+    query_text: &str,
+    cfg: &PackConfig,
+) -> String {
+    let _snapshot = store.snapshot();
+    let query_tokens: Vec<TokenId> = tokenizer.encode_text(query_text);
+
+    // Anchor-weighted seeds plus specificity-scored bridge facts
+    // (SPEC §12.5), the shared candidate pipeline.
+    let (scored, _seeds) = candidates_for_query(store, index, tokenizer, query_text, &[], 64);
+
+    let packed: Pack = run_pack(store, index, tokenizer, &query_tokens, &scored, cfg);
+    let tokens = if cfg.serialize_fact_titles {
+        serialize_with_titles(store, &packed, tokenizer.delimiter(), tokenizer)
+    } else {
+        serialize(store, &packed, tokenizer.delimiter())
+    };
+    reader.answer(&query_tokens, &tokens)
+}
 
 #[cfg(test)]
-mod tests {
+mod minidora_tests {
     use super::babelea::{
         is_gated_insufficient, parse_babelea_jsonl_line, split_pack_into_non_shared_slots,
         INSUFFICIENT_MARKER,
@@ -384,8 +449,10 @@ depth: surface
             .iter()
             .any(|s| s.role == SlotRole::Intention));
 
-        let mut cfg = SwarmConfig::default();
-        cfg.topology = SwarmTopology::parse("17").unwrap();
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::parse("17").unwrap(),
+            ..Default::default()
+        };
 
         let loc_ans = exo.answer_injection("傘はどこにありますか？", &inj, &cfg);
         assert!(
@@ -618,8 +685,10 @@ depth: surface
 
         let engine = SwarmEngine::new(&model, None);
         let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
-        let mut cfg = SwarmConfig::default();
-        cfg.topology = SwarmTopology::parse("7").unwrap();
+        let cfg = SwarmConfig {
+            topology: SwarmTopology::parse("7").unwrap(),
+            ..Default::default()
+        };
 
         let ans = exo.answer_raw_pack(
             "本番環境はどこで動いていますか？",
@@ -630,5 +699,33 @@ depth: surface
         );
         assert!(!ans.gated);
         assert!(ans.answer.contains("東京リージョン"), "got: {}", ans.answer);
+    }
+
+    #[test]
+    fn test_babelea_v020_passthrough_and_slots_jsonl_bridge() {
+        use super::babelea::{answer_babelea_record_with_profile, parse_babelea_jsonl_line};
+        let pt_line = r#"{"id":"c1","query":"こんにちは、元気ですか？","passthrough":true,"pack":"","tokens":0,"hits":0,"confidence":"insufficient","coverage":0.000,"latency_us":42,"abstain":false,"abstain_reason":null,"synthesized":null}"#;
+        let rec = parse_babelea_jsonl_line(pt_line).unwrap();
+        assert!(rec.passthrough);
+        assert!(!rec.is_gated(), "passthrough=true must never trigger U4 abstention");
+
+        let model = dummy_frozen_minidora();
+        let engine = SwarmEngine::new(&model, None);
+        let exo = MinidoraExoskeleton::new_hybrid(&engine, MinidoraTuningProfile::default());
+        let cfg = SwarmConfig {
+            max_pixels: 3,
+            ..Default::default()
+        };
+        let (ans, gated, used_toks, _) =
+            answer_babelea_record_with_profile(&exo, &rec.query, &rec, 100, &cfg);
+        assert!(!gated);
+        assert_eq!(used_toks, 0);
+        assert_ne!(ans, super::babelea::DEFAULT_ABSTENTION_JA);
+
+        let slots_line = r#"{"id":"c2","query":"決済DBは？","passthrough":false,"pack":"","slots":["決済DBはAegisDBです。","ポートは15432です。"],"tokens":18,"hits":2,"confidence":"high","coverage":0.850,"latency_us":120}"#;
+        let rec2 = parse_babelea_jsonl_line(slots_line).unwrap();
+        assert_eq!(rec2.slots.len(), 2);
+        assert!(rec2.effective_pack().contains("<|endoftext|>"));
+        assert!(!rec2.is_gated());
     }
 }

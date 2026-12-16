@@ -1,12 +1,38 @@
 [package]
 name = "babelea-minidora"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
-description = "Zero-dependency Rust Minidora-dedicated deterministic exoskeleton, Native FP16 (F16C+AVX2) engine, 8x32x32 Virtual GLA & .bvocab Ridge Vocabulary Layer, .bswarm Stigmergy, & Arbitrary-N Swarm Reader for frozen summerAIO/minidora."
+description = "Unified Babelea v0.2.0 deterministic token-space knowledge layer + Minidora Native FP16 (F16C+AVX2) engine, 8x32x32 Virtual GLA, .bvocab Ridge Vocabulary Layer, & .bswarm Stigmergy Swarm Reader."
+repository = "https://github.com/Babelea/Babelea-Minidora"
+readme = "README.md"
+default-run = "babelea-minidora"
+keywords = ["rag", "memory", "knowledge-graph", "mcp", "minidora"]
+categories = ["algorithms", "database-implementations", "text-processing"]
+exclude = [
+    ".github/",
+    "assets/",
+    "fuzz/",
+    "integrations/",
+    "python/",
+    "tests/test_*.py",
+]
+
+[lib]
+name = "babelea_minidora"
+path = "src/lib.rs"
+
+[[bin]]
+name = "babelea-minidora"
+path = "src/main.rs"
+
+[[bin]]
+name = "babelea"
+path = "src/bin/babelea.rs"
 
 [dependencies]
-# Zero external crate dependencies (100% Rust std).
+tiktoken-rs = "0.7"
 
 [profile.release]
 opt-level = 3
