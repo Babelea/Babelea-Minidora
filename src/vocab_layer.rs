@@ -886,7 +886,8 @@ impl BabeleaVocabLayer {
 
         let mut step = 0usize;
         while step < cfg.max_pixels {
-            let mut jump_target: Option<(usize, Option<(usize, usize, usize)>)> = None;
+            type SpanTriple = (usize, usize, usize);
+            let mut jump_target: Option<(usize, Option<SpanTriple>)> = None;
 
             if let Some((cs, ck)) = engram.active_cursor {
                 let next_byte_off = (ck + 1) * 3;
@@ -906,7 +907,7 @@ impl BabeleaVocabLayer {
                 let (entropy_nats, _) = model.r_channel_logits_and_entropy(&h_normed, &mut r_logits);
                 if entropy_nats >= self.config.entropy_gate_nats {
                     let h_white = self.whitener.whiten(&h_normed);
-                    let mut best: Option<(usize, f32, Option<(usize, usize, usize)>)> = None;
+                    let mut best: Option<(usize, f32, Option<SpanTriple>)> = None;
 
                     for &vid in &active_vids {
                         if jumped_vids.contains(&vid) || self.entries[vid].token.len() < 4 {
@@ -921,7 +922,7 @@ impl BabeleaVocabLayer {
                             .copied()
                             .find(|&(s_i, b_st, _, v)| {
                                 v == vid
-                                    && engram.slots.get(s_i).map_or(false, |sl| {
+                                    && engram.slots.get(s_i).is_some_and(|sl| {
                                         let px_idx = b_st / 3;
                                         sl.weight >= 0.15
                                             && sl.credits.get(px_idx).copied().unwrap_or(0.0) > 0.5
@@ -937,10 +938,10 @@ impl BabeleaVocabLayer {
                             .and_then(|(s_i, _, _)| engram.slots.get(s_i).map(|s| s.weight))
                             .unwrap_or(0.0);
                         let score = cos + self.config.gla_energy_weight * gla_e + 0.22 * slot_w;
-                        if score >= self.config.copy_score_threshold {
-                            if best.map_or(true, |(_, bs, _)| score > bs) {
-                                best = Some((vid, score, span_opt));
-                            }
+                        if score >= self.config.copy_score_threshold
+                            && best.is_none_or(|(_, bs, _)| score > bs)
+                        {
+                            best = Some((vid, score, span_opt));
                         }
                     }
                     if let Some((vid, _, sp)) = best {
@@ -959,9 +960,9 @@ impl BabeleaVocabLayer {
                 if let Some((s_i, b_start, b_end)) = span_info {
                     if let Some(slot) = engram.slots.get_mut(s_i) {
                         let px_start = b_start / 3;
-                        let px_end = ((b_end + 2) / 3).min(slot.credits.len());
-                        for k in px_start..px_end {
-                            slot.credits[k] = 0.0;
+                        let px_end = b_end.div_ceil(3).min(slot.credits.len());
+                        for cred in &mut slot.credits[px_start..px_end] {
+                            *cred = 0.0;
                         }
                         if b_end % 3 == 0 && b_end / 3 > 0 {
                             engram.active_cursor = Some((s_i, (b_end / 3) - 1));
@@ -1415,8 +1416,8 @@ fn find_stop_seq(buf: &[u8]) -> Option<usize> {
 
 fn power_iter_256(vecs: &[[f32; E]], ortho: Option<&[f32; E]>) -> [f32; E] {
     let mut u = [0.0_f32; E];
-    for d in 0..E {
-        u[d] = if d % 2 == 0 { 1.0 } else { -0.5 } / (E as f32).sqrt();
+    for (d, elem) in u.iter_mut().enumerate().take(E) {
+        *elem = if d % 2 == 0 { 1.0 } else { -0.5 } / (E as f32).sqrt();
     }
     if let Some(o) = ortho {
         let p = dot_256(&u, o);
@@ -1521,13 +1522,13 @@ fn splitmix64(mut x: u64) -> u64 {
 pub fn deterministic_zero_mean_gla_heads(bytes: &[u8], salt: u64) -> [[f32; HD]; NH] {
     let mut out = [[0.0_f32; HD]; NH];
     let base = fnv1a64(bytes, salt);
-    for hd in 0..NH {
+    for (hd, head_out) in out.iter_mut().enumerate().take(NH) {
         let mut s = base ^ ((hd as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
-        for i in 0..HD {
+        for elem in head_out.iter_mut().take(HD) {
             s = splitmix64(s);
-            out[hd][i] = ((s >> 40) as f32) * (1.0 / ((1u32 << 23) as f32)) - 1.0;
+            *elem = ((s >> 40) as f32) * (1.0 / ((1u32 << 23) as f32)) - 1.0;
         }
-        zero_mean_unit_32(&mut out[hd]);
+        zero_mean_unit_32(head_out);
     }
     out
 }
@@ -1631,9 +1632,9 @@ mod tests {
         let q = 128usize;
 
         let mut true_w = vec![0.0_f32; p * q];
-        for i in 0..(p * q) {
+        for (i, w_elem) in true_w.iter_mut().enumerate().take(p * q) {
             let s = splitmix64(i as u64 + 41);
-            true_w[i] = (((s >> 40) as f32) / ((1u32 << 23) as f32) - 1.0) * 0.25;
+            *w_elem = (((s >> 40) as f32) / ((1u32 << 23) as f32) - 1.0) * 0.25;
         }
         let mut x = vec![0.0_f32; n * p];
         let mut y = vec![0.0_f32; n * q];

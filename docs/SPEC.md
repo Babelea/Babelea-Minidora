@@ -1,38 +1,68 @@
-# Babelea-Minidora アーキテクチャ統合仕様書（Rev 1.9 — Universal `F16C+AVX2` Engine, `3.42M` Virtual GLA & `.bvocab` Vocabulary Layer, Codebase AST Call-Graph & `.bswarm` Stigmergy v0.8.1）
+# Babelea Architecture & Specification
 
-## 1. 設計原則：Minidora完全凍結 × 全世代チェックポイント自動判別 × 外出し仮想GLA・語彙層統合
+**Babelea** is a deterministic token-space knowledge and cognitive memory layer written in Rust 2021 (`0` neural weights, `0` LLM calls inside the engine, sole crate dependency `tiktoken-rs`).
 
-**Babelea-Minidora v0.8.1** は、[`summerAIO/minidora`](https://huggingface.co/summerAIO/minidora) の現行および過去の全チェックポイントを `SafeTensors` ヘッダから自動判別し、勾配学習（誤差逆伝播）ゼロのまま駆動する純粋 Rust 知能層（外部依存クレート完全ゼロ・MIT License）である：
+Babelea shifts fact atomization, calendar date resolution, entity typing, contradiction supersession, and relational closure from query time to **write time**, then serves exact-budget, KV-cache-preserving unlabeled memory state at sub-millisecond latency.
 
-- **現行上流 `3.42M` 版（`PNRLM4ForByteRGB` / 48テンソル `F32` / `13.68 MB` / HF `main` `b2ff79a2` Symbolic Rule Grounding SFT および旧 `8dcf5efc`）**：ロード時に主要線形重み（`2.88M` パラメータ ＝ 全体の `84.3%`）を自動的に IEEE-754 binary16（`WeightBuf::F16`）へ詰め替え、**ランタイム重み `7.55 MiB`（`-42.1%`、CPU L3 キャッシュ常駐）** で `F16C + AVX2 + FMA` 駆動する。さらに上流モデルが持たない GLA 連想メモリの代替として、Babelea 側でパラメータゼロの **`8×32×32` 仮想 GLA 連想 KV バンク（`32 KiB`）** を `AgentState.gla` に外付けする。
-- **`8.17M` 版（`MiniDoraGLACommModel` / 131テンソル / FP16 `53404e26` `15.61 MiB` および F32 `1a04148c` `31.19 MiB` → ランタイム重み `16.67 MiB`）**：凍結4層 `PNRLM4` ＋ 4層 `CausalConv1d(k=7) + 8-Head GLA + SwiGLU-1024 + CrossLayerCommRouter` を厳密 $O(1)$ 再帰状態（`156 KiB` F32 / `.bswarm` `78 KiB` FP16）で駆動する。
+## 1. Design Principles
 
-## 2. 全チェックポイント共通のネイティブ FP16（`F16C + AVX2 + FMA`）直接行列演算
+1. **Write-Time Resolution**: Ambiguity, relative dates (`yesterday`, `昨日`, `last week`), numeric grouping, bi-temporal validity intervals, and contradiction supersession are resolved deterministically during ingestion.
+2. **Token-Space Exactness**: Facts are stored directly as pre-encoded BPE `TokenBlock` instances (`o200k_base` or `PluggableBpeTokenizer` `.tiktoken` / `cl100k_base`), so every packed context strictly satisfies `total_tokens <= budget_tokens` without character-ratio heuristics.
+3. **Intrinsic Pre-Existing Memory (`L1 + L2 + L3`)**: Matched knowledge is rendered as unlabeled declarative world-state prose (`EpistemicMode::Intrinsic`) rather than quoted RAG snippets, while unmatched queries cleanly pass through (`passthrough: true`, `0` injected tokens, `abstain: false`) so the language model behaves 100% normally.
+4. **Replaceable Reader Models**: Because multi-hop entity chaining, cross-script phonological bridging, date/sum arithmetic, and `U4` missing-attribute detection execute deterministically before generation, off-the-shelf reader models operate reliably without retrieval RL.
 
-`src/safetensors.rs` および `src/pnrlm4.rs`（`WeightBuf::from_st`）により、ディスク上が `F16` のテンソルはゼロコピー変換でそのまま保持し、ディスク上が `F32` の線形層テンソル（`b2ff79a2` 等）もロード時に最近接偶数丸め `f32_slice_to_f16` で `WeightBuf::F16` に格納する。推論時は `_mm256_cvtph_ps`（`F16C`）＋ `_mm256_fmadd_ps`（`FMA`）の4行アンロールカーネル（`matvec_f16_avx2`）で直接演算を行う：
+## 2. Write-Time Pipeline (`atomize` -> `normalize` -> `entities` -> `resolve` -> `derive`)
 
-- 現行 `3.42M`（`b2ff79a2`）ランタイム重み：**`13.05 MiB -> 7.55 MiB`（`-42.1%` 削減、`native_f16c = true`）**
-- `8.17M`（`53404e26` / `1a04148c`）ランタイム重み：**`31.17 MiB -> 16.67 MiB`（`-46.5%` 削減、`25.2%〜29.6%` 高速化）**
+- **Atomization (`src/atomize.rs`, `src/code.rs`)**: Splits prose (English & Japanese) into self-contained statements, or extracts symbol signatures, docstrings, imports, and caller-to-callee graph edges from **Rust, Python, TypeScript/JavaScript, and Go** files.
+- **Normalization & Calendar Resolution (`src/normalize.rs`, `src/resolve.rs`)**: Folds full-width forms, normalizes numbers, and resolves absolute and relative EN/JA date expressions against a reference `Day` into canonical dates and `[valid_from, valid_to]` intervals.
+- **Entity Typing & Auto-Supersession (`src/entities.rs`, `src/ingest.rs`)**: Extracts typed entities (`Person`, `Organization`, `Place`, `Date`, `Number`, `Other` — including qualified `module::symbol` code paths) and predicate signatures, linking older facts via `superseded_by` and excluding them from active packs whenever a newer statement updates an active single-valued `(subject, predicate_frame)` with overlapping validity.
+- **Write-Time Relational Derivation (`src/derive.rs`)**: Computes bounded transitive `located-in` / `subclass-of` / `part-of` / `depends-on` closures and retracts derived conclusions automatically via well-founded reachability when any premise is superseded or removed.
 
-## 3. 個別永続状態スォーム（`.bswarm` FP16）と `3.42M` 仮想 GLA プローブ（`src/stigmergy.rs`）
+## 3. Binary `.bpack` Format (`v1` / `v2`) & 3-Tier Multi-Shard LSM `OverlayEngine`
 
-スォームの各個体 $a \in \{0 \dots N-1\}$ にモジュール/ドメイン別の**非共有・永続ファストウェイト状態 $S^{(a)}$**（FP16 `.bswarm` 形式、FNV-1a 64bit チェックサム付き）を割り当てる：
+- **`.bpack` (`src/bpack.rs`)**: Little-endian, 64-byte-header, `mmap`-backed (`MADV_RANDOM`) immutable container supporting `.bpack` v2 generation alongside full `.bpack` v1 read compatibility:
+  - Tokenizer verification hash, $O(1)$ header-and-directory FNV-1a verification on `mmap` open, and 64-bit payload integrity verification (`Bpack::verify_integrity`).
+  - 64-byte cache-line-aligned `FactMetaV2` records (`48-bit` token offsets, `32-bit` `source_pack_id`, `64-bit` `.bsrc` byte offsets, and `40-bit` zero-false-negative content-feature Bloom masks), packed `u24` (3-byte) `TokenArena` storage for vocabularies up to `16,777,216` tokens, 64-bit facet bitmasks, and CSR bidirectional relation edges.
+  - 128-doc blocked postings lists with contiguous `BlockSkipEntry` tables queried via $O(\log B)$ galloping/binary **Block-Max WAND** exact top-$K$ pruning.
+  - Write-time precompiled cross-script Katakana ↔ ASCII phonetic skeleton CSR postings (`TAG_PHONETIC_INDEX`), per-shard 64-Kbit 2-hash token-and-phonetic Bloom filters (`TAG_SHARD_BLOOM`), and optional `.bsrc` verbatim span sidecar for sub-span promotion.
+- **3-Tier LSM `OverlayEngine` (`src/overlay.rs`), `.bmanifest` & Shared-Theta Multi-Shard WAND**: Coordinates an in-memory `L0` delta, minor `L1` `mmap` shards, and size-tiered/partitioned `L2+` `mmap` base shards:
+  - `.bmanifest` CRC-verified, path-confined shard directory tracking `L1`/`L2+` `.bpack` shards and per-shard `.btomb` tombstone bitsets across live multi-process `sync_external_changes`.
+  - `.bwal` CRC-verified write-ahead log replaying uncompacted `upsert_fact`, `tombstone_fact`, and `append_memory_turn` mutations on startup.
+  - Fast $O(|\Delta|)$ `L0 -> L1` shard flushes (`flush_delta_shard`, `--auto-compact`) and cascading logarithmic Size-Tiered Merges (`LsmConfig`) leaving multi-GB `L2` base shards untouched, plus size-capped partitioned `L2` consolidation (`merge_bpacks_partitioned_with_tokenizer`, `compact_to_path`, and $O(S)$-snapshot `start_async_compaction`) merging `.bpack` v2 sections directly in token space without BPE decoding.
+  - `search_multi_shard_block_max_wand` combining $O(|Q|)$ `TAG_SHARD_BLOOM` shard pruning, exact Unified Global IDF across shards, and newest-to-oldest Shared-Theta upper-bound shard and block pruning.
 
-1. **連想有効ランクの拡張と `3.42M` 仮想 GLA トレース**：`8.17M` ではネイティブ GLA 状態（累積有効ランク `erank 5.80 -> 54.46`、`9.39倍`）を保持し、現行 `3.42M`（`b2ff79a2`）でも `accumulate_virtual_gla_trace` により `PNRLM4` の8ヘッド32次元正規化軌道から仮想 GLA 外積行列 $S^{(a)} \in \mathbb{R}^{8 \times 32 \times 32}$ を構築・永続化することで、ヒープクローンゼロの GLA 連想エネルギープローブ $\|q^\top S^{(a)}\|_2$ を両アーキテクチャで統一稼働させる。
-2. **多段スティグマジー黒板リレー（`Wave 1 -> Wave 2 -> ...`）** および **局所 $O(1)$ マルチターン記憶更新（`swarm-ask --remember`）**。
+## 4. Pre-Existing Cognitive State & Clean No-Match Passthrough
 
-## 4. ネイティブ FP16 Babelea 専用語彙層・仮想 GLA 外積束縛・閉形式 Ridge 射影（`src/vocab_layer.rs`, `.bvocab`）
+- **Content-Grounded Noise Elimination (`QueryContentMatcher`)**: Eliminates raw BPE particle/stopword/punctuation-only WAND matches (e.g., Japanese `の`, `は`, `。` or partial Katakana bigram collisions such as `ログイン` vs `ログ`) at the search root.
+- **L1 Epistemic Premise & `U4` `KnownUnknownBoundary` (`render_intrinsic_premise`)**:
+  - `EpistemicMode::Silent` (`passthrough: true`): Babelea returns `""` (`0` tokens, `abstain: false`) whenever Babelea includes no grounded match, guaranteeing normal default LLM behavior (`attach_memory_or_passthrough`).
+  - `EpistemicMode::Intrinsic`: Strips structural/bi-temporal markers (`[CURRENT ...]`, `(supersedes ...)`, `<|endoftext|>`) into unlabeled declarative sentences.
+  - `EpistemicMode::KnownUnknownBoundary`: On entity-matched missing-attribute traps (e.g., intermediate entity exists in memory, terminal possessed attribute does not), emits verified intermediate facts alongside an explicit natural memory-boundary sentence.
+- **L2 Monotonic Append-Only Resident KV (`SessionPacker`, `OverlayEngine::session_turn`)**: Splits the token budget into an append-only `resident_prefix` (retaining promoted anchors byte-identically across topic switches for 100% LLM KV-cache reuse until superseded/tombstoned) and a recency-decayed `fleeting_tail`, while preserving `resident_prefix` internally and setting `premise_text` to `""` (`passthrough: true`) on unmatched turns.
+- **L3 Sub-Conscious Stream Delta Repack (`OverlayEngine::preconscious_delta_repack`)**: Monitors streaming partial input or `<think>` / code tokens, triggering recall strictly on newly surfaced session identifiers and returning only unseen 2–3 hop delta facts.
 
-Byte-RGB ピクセル単位で動作する凍結 Minidora（`3.42M` / `8.17M`）に対し、未学習の専門語彙・造語・ASCII コード識別子をネイティブ語彙として読み書きさせる逆伝播ゼロの3機構を `.bvocab` FP16 ポッドとして統合している：
+## 5. Cross-Script Phonetic, Multi-Hop & Stigmergic Reasoning
 
-1. **RGB-3 位相ロック既知アンカー置換と左→右単調 Copy Jump**：3バイトの整数倍でない未知語（例：7バイト `"AegisDB"`、`7 mod 3 = 1`）を16種類の純3バイト整列（`len % 3 == 0`）日本語品詞アンカーへ内部状態および `ByteEngramCursor` グリッド上で置換し、状態ショックと後続助詞・助動詞の RGB-3 位相ズレを同時に防ぎつつ、左から右への単調プレフィックス完了条件の下で1ステップのマルチバイト **Copy Jump** 出力を行う。
-2. **`3.42M` / `8.17M` 共通のゼロ平均双線形 GLA / 仮想 GLA 外積束縛**：各ヘッドで平均ゼロ・単位ノルム（$\mathbf{1}^\top k_h = 0, \|k_h\|_2 = 1$）に直交化した $(k^{(h)}(w), v^{(h)}(s))$ を `8×32×32` 行列へ $\beta \, k^{(h)}(w) \otimes v^{(h)}(s)$ として書き込み、双線形内積 $\frac{1}{8} \sum_h k_h(w)^\top S_h v_h(w)$ で照合する。**現行 `3.42M`（`b2ff79a2`）の仮想 GLA バンク上では対象語 `0.4500` 対 非対象語 `0.0000`（完全直交分離）**、`8.17M` FP16 上では `0.4946` 対 `0.0703`（`7.04倍` 分離）を達成する。
-3. **`WeightBuf::F16` 閉形式コレスキー Ridge 射影（逆伝播ゼロ）**：Multi-Hash バイト N-gram ＋ 日英音素骨格特徴 $X$ から白色化隠れ空間 $Y$ への射影 $(X^\top X + \lambda I) W = X^\top Y$ を純粋 Rust の `f64` コレスキー分解で厳密求解し、`128 KiB` `WeightBuf::F16`（`F16C + AVX2 + FMA`）として実行する。
+- **Zero-Dictionary Katakana ↔ ASCII Metaphone Matching (`src/reasoning.rs`)**: Projects Katakana loanwords and English tokens into consonant skeletons (`キャッシュ ↔ cache`, `データベース ↔ database`, `レートリミット ↔ rate limit`, `ログイン ↔ login`) indexed in $O(1)$ via `PhoneticBpackIndex`.
+- **2–3 Hop Directional Entity Chasing & Symbolic Micro-Operators**: Expands `RHS(S_1) -> LHS(S_2) [-> LHS(S_3)]` chains across `.bpack` / `OverlayEngine`. It evaluates chronological `latest`/`earliest`, exact day-span deltas, comma-aware unit-aligned sums, distinct counts, coordinated `AとB` / `A and B` pairing, and dimension-generic All-but-the-Top (`k = 2`) Whitened `SpanMaxSim`.
+- **Multi-Wave Stigmergic Blackboard (`src/federated.rs`)**: `FederatedMount::pack_stigmergic` and `OverlayEngine::stigmergic_pack` post Wave-1 recalled callees, structured identifiers, and RHS entities onto a shared blackboard to wake dormant peer `.bpack` shards (`Memory -> Code -> Knowledge`) across up to 5 waves.
 
-## 5. ベンチマーク実測値（現行 `3.42M` `b2ff79a2` ＆ `8.17M` `53404e26`、全 39 テスト通過）
+## 6. Pure-IR `MemoryIndex`, `.bmem` v3 `mmap` LSM Shards & Evaluation Summary
 
-| 評価スイート / 構成 | 現行 `3.42M` (`b2ff79a2`, `7.55 MiB` `F16C` + 仮想GLA) | `8.17M` FP16 (`53404e26`, `16.67 MiB` `F16C`) |
-| :--- | :--- | :--- |
-| QA 3スイート統合（`sample` 6 + `v1` 40 + `v2` 32 = 全78問） | **`77 / 78` 完全一致**（`.bvocab` 有効時も同一） | **`77 / 78` 完全一致**（`.bvocab` 有効時も同一） |
-| 未学習造語 OOV 双線形 GLA 分離 ＆ Copy Jump 生成 | **`0.4500 vs 0.0000`** / 助動詞接続完全一致 | **`0.4946 vs 0.0703` (`7.04x`)** / 完全一致 |
-| `code_qa_bench.jsonl`（16問）: 多段スティグマジー永続スォーム | **`16 / 16` (`100.0%`)** | **`16 / 16` (`100.0%`, `63.4 ms`)** |
+`MemoryIndex` (`src/memory.rs`) stores and indexes conversational turns using a 4-pass morphological stemmer, `CamelCase` splitter, CJK script-boundary bigrams, cross-script phonetic postings, lightweight common abbreviation normalization, BM25 + Per-Facet RRF, role-aware RM3 pseudo-relevance feedback, 1-hop/2-hop rare-stem expansion, and submodular saturation packing:
+- **`.bmem` v3 `mmap` Shards (`MappedMemoryPack`, with `.bmem` v2 read compatibility)**: Provides $O(1)$ header-and-directory FNV-1a verification on `mmap` open, fixed-width 48-byte `TurnMetaV3` random access, pre-encoded 3-byte `u24` BPE `TokenArena` excerpts (`0` candidate-turn BPE re-encodings at query time), 64-Kbit 2-hash stem-and-phonetic Shard Bloom pruning, and zero-re-stem K-way binary merge (`merge_bmem_shards`).
+- **Zero-WAL-Bloat LSM Integration (`OverlayEngine`)**: `flush_memory_shard`, `set_auto_flush_memory`, `flush_delta_shard`, `compact_to_path`, and `start_async_compaction` flush live `L0` turns into `L1`/`L2+` `.bmem` v3 `mmap` shards tracked by `.bmanifest` (`BMAN v2`), shrinking `.bwal` back to its 8-byte header after flush while querying shards sparsely via `retrieve_and_pack_multi_shard`.
+
+Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_tokens = 8`, `0` neural weights, `0` hardcoded domain thesaurus):
+
+| Benchmark | Questions | TURN | MEAN | SESSION |
+|---|---:|---:|---:|---:|
+| **LoCoMo** | `1,978` | **88.1%** | **91.6%** | **96.4%** |
+| **LongMemEval-S** | `479` | **96.9%** | **97.9%** | **98.2%** |
+
+## 7. MCP / JSON-RPC 2.0 Server (`babelea serve`)
+
+`babelea serve` runs a zero-dependency newline-delimited JSON-RPC 2.0 / MCP (`protocolVersion: "2024-11-05"`) server on stdio. `babelea serve` provides 16 tools:
+`babelea_query`, `babelea_reason`, `babelea_session_turn`, `babelea_preconscious`, `babelea_stigmergy`, `babelea_repack`, `babelea_upsert`, `babelea_tombstone`, `babelea_compact`, `babelea_memory_append`, `babelea_memory_pack`, `babelea_hybrid_pack`, `babelea_neveremem_ingest`, `babelea_neveremem_inject`, `babelea_neveremem_decay`, and `babelea_stats`.
+
+Since `v0.1.1`, all 64-bit `fact_id` values in MCP tool responses (including `fact_id`, `fact_ids`, and `superseded_ids`) are serialized as decimal strings to avoid IEEE-754 53-bit precision loss in JavaScript/V8 clients, while request parameters accept either unsigned 64-bit JSON integers or decimal strings.
